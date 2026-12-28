@@ -31,18 +31,52 @@ const escapeRegex = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const PLAIN_END_BOUNDARY   = '(?=[/?#"\'\\\\<>\\s,;\\)\\]}&]|$)';
 const ENCODED_END_BOUNDARY = '(?=%2[fF]|%3[fF]|%23|%26|[/?#"\'\\\\<>\\s,;\\)\\]}&]|$)';
+const JS_ROOT_REDIRECT_RE  = /(?<![.\w$])((?:(?:window|document|top|parent|self)\.)*location(?:\.(?:href|pathname|replace|assign))?)(\s*(?:=|\()\s*)(['"])\/\3/g;
+const META_REFRESH_RE      = /(<meta\s+[^>]*http-equiv\s*=\s*['"]?refresh['"]?[^>]*content\s*=\s*['"]?\d+\s*;\s*url\s*=\s*['"]?)\/([^'"]*['"]?\s*\/?>)/gi;
+const CF_BEACON_RE         = /<script\b[^>]*static\.cloudflareinsights\.com[^>]*>\s*<\/script>/gi;
+const URL_OR_STATE_RE      = /http|state=/i;
+const MAX_REGEX_CACHE      = 128;
+
+const _targetRegexCache = new Map();
+
+function getTargetRegexes(targetIp) {
+    const cached = _targetRegexCache.get(targetIp);
+    if (cached) return cached;
+
+    if (_targetRegexCache.size >= MAX_REGEX_CACHE) {
+        const oldestKey = _targetRegexCache.keys().next().value;
+        _targetRegexCache.delete(oldestKey);
+    }
+
+    const escapedTarget  = escapeRegex(targetIp);
+    const portOpt        = defaultPortOptional(targetIp);
+    const encodedTarget  = escapeRegex(encodeURIComponent(targetIp));
+    const encodedPortOpt = targetIp.includes(':') ? '' : '(?:%3A(?:80|443))?';
+    const prefixAlt      = escapedTarget === encodedTarget
+        ? escapedTarget
+        : `(?:${escapedTarget}|${encodedTarget})`;
+
+    const entry = {
+        baseHost: targetIp.split(':')[0],
+        ipPrefixRe: new RegExp(`^/${prefixAlt}(?=[/?#]|$)`, 'i'),
+        targetRe: new RegExp(`https?://${escapedTarget}${portOpt}${PLAIN_END_BOUNDARY}`, 'g'),
+        protoRelRe: new RegExp(`(^|["'(\\s=])//${escapedTarget}${portOpt}${PLAIN_END_BOUNDARY}`, 'g'),
+        jsonSlashedRe: new RegExp(`https?:\\\\/\\\\/${escapedTarget}${portOpt}${PLAIN_END_BOUNDARY}`, 'g'),
+        encodedTargetRe: new RegExp(`https?%3A%2F%2F${encodedTarget}${encodedPortOpt}${ENCODED_END_BOUNDARY}`, 'gi'),
+        absLocationRe: new RegExp(`^(?:https?:)?//${escapedTarget}${portOpt}(?=[/?#]|$)`),
+    };
+    _targetRegexCache.set(targetIp, entry);
+    return entry;
+}
 
 /**
- * Build a RegExp matching a leading `/{ip}` path segment in both literal
+ * Build (or retrieve cached) RegExp matching a leading `/{ip}` path segment in both literal
  * (`:port`) and URL-encoded (`%3Aport`) forms, bounded by `/`, `?`, `#`, or end.
  * @param {string} ip
  * @returns {RegExp}
  */
 function ipPrefixRegex(ip) {
-    const raw = escapeRegex(ip);
-    const enc = escapeRegex(encodeURIComponent(ip));
-    const alt = raw === enc ? raw : `(?:${raw}|${enc})`;
-    return new RegExp(`^/${alt}(?=[/?#]|$)`, 'i');
+    return getTargetRegexes(ip).ipPrefixRe;
 }
 
 /**
@@ -105,7 +139,7 @@ function defaultPortOptional(targetIp) {
  * @returns {string}
  */
 function rewriteBase64State(text, fromUrl, toUrl) {
-    if (!text || !fromUrl) return text;
+    if (!text || !fromUrl || !text.includes('state=')) return text;
     return text.replace(/state=([a-zA-Z0-9+/=_%-]+)/g, (match, b64) => {
         try {
             const decoded = Buffer.from(decodeURIComponent(b64), 'base64').toString('utf8');
@@ -136,59 +170,56 @@ function rewriteBase64State(text, fromUrl, toUrl) {
  *
  * Handles plain, protocol-relative, URL-encoded, JSON-escaped, Base64-embedded
  * forms, inline JS root redirects, meta refresh tags, and strips Cloudflare
- * beacon scripts.
+ * beacon scripts. Uses fast substring guards and cached per-device RegExps to
+ * avoid scanning multi-megabyte bundles unnecessarily.
  *
  * @param {string}                         text
- * @param {string}                         targetIp   e.g. "192.168.100.10"
+ * @param {string}                         targetIp       e.g. "192.168.100.10"
  * @param {import('http').IncomingMessage} req
+ * @param {string}                         [contentType='']
  * @returns {string}
  */
-function replaceAbsoluteUrls(text, targetIp, req) {
-    const proxyBase     = proxyBaseUrl(req, targetIp);
-    const escapedTarget = escapeRegex(targetIp);
-    const portOpt       = defaultPortOptional(targetIp);
+function replaceAbsoluteUrls(text, targetIp, req, contentType = '') {
+    if (!text) return text;
 
-    const targetRe     = new RegExp(`https?://${escapedTarget}${portOpt}${PLAIN_END_BOUNDARY}`, 'g');
-    const protoRelRe   = new RegExp(`(^|["'(\\s=])//${escapedTarget}${portOpt}${PLAIN_END_BOUNDARY}`, 'g');
-    const jsonSlashed  = new RegExp(`https?:\\\\/\\\\/${escapedTarget}${portOpt}${PLAIN_END_BOUNDARY}`, 'g');
-    const proxySlash   = proxyBase.replace(/\//g, '\\/');
+    const ct       = contentType ? contentType.toLowerCase() : '';
+    const isHtml   = !ct || ct.includes('text/html');
+    const isJsHtml = !ct || isHtml || ct.includes('javascript');
+
+    const proxyBase = proxyBaseUrl(req, targetIp);
+    const rx        = getTargetRegexes(targetIp);
 
     let out = text;
 
-    // 1. Plain & protocol-relative: http://192.168.x.x or //192.168.x.x → proxyBase
-    out = out.replace(targetRe, proxyBase);
-    out = out.replace(protoRelRe, `$1${proxyBase}`);
-
-    // 2. URL-encoded: http%3A%2F%2F192.168.x.x → encodeURIComponent(proxyBase)
-    const encodedTarget   = escapeRegex(encodeURIComponent(targetIp));
-    const encodedPortOpt  = targetIp.includes(':') ? '' : '(?:%3A(?:80|443))?';
-    const encodedTargetRe = new RegExp(
-        `https?%3A%2F%2F${encodedTarget}${encodedPortOpt}${ENCODED_END_BOUNDARY}`,
-        'gi'
-    );
-    out = out.replace(encodedTargetRe, encodeURIComponent(proxyBase));
-
-    // 3. JSON-escaped: http:\/\/192.168.x.x → JSON-escaped proxyBase
-    out = out.replace(jsonSlashed, proxySlash);
+    // 1–3. Plain, protocol-relative, URL-encoded, and JSON-escaped self-URLs
+    // Fast-path: digits/dots in baseHost are never altered by encodeURIComponent or JSON escaping.
+    if (out.includes(rx.baseHost)) {
+        out = out.replace(rx.targetRe, proxyBase);
+        out = out.replace(rx.protoRelRe, `$1${proxyBase}`);
+        out = out.replace(rx.encodedTargetRe, encodeURIComponent(proxyBase));
+        out = out.replace(rx.jsonSlashedRe, proxyBase.replace(/\//g, '\\/'));
+    }
 
     // 4. Base64-encoded JSON state parameter (Home Assistant OAuth)
-    out = rewriteBase64State(out, targetIp, proxyBase);
+    if (out.includes('state=')) {
+        out = rewriteBase64State(out, targetIp, proxyBase);
+    }
 
     if (!req.isHostTarget) {
         // 5. Inline JS root redirects: location = "/", window.location.href = "/", location.replace('/')
-        out = out.replace(
-            /(?<![.\w$])((?:(?:window|document|top|parent|self)\.)*location(?:\.(?:href|pathname|replace|assign))?)(\s*(?:=|\()\s*)(['"])\/\3/g,
-            `$1$2$3/${targetIp}/$3`
-        );
+        if (isJsHtml && out.includes('location')) {
+            out = out.replace(JS_ROOT_REDIRECT_RE, `$1$2$3/${targetIp}/$3`);
+        }
         // 6. Meta refresh to root: <meta http-equiv="refresh" content="0; url=/">
-        out = out.replace(
-            /(<meta\s+[^>]*http-equiv\s*=\s*['"]?refresh['"]?[^>]*content\s*=\s*['"]?\d+\s*;\s*url\s*=\s*['"]?)\/([^'"]*['"]?\s*\/?>)/gi,
-            `$1/${targetIp}/$2`
-        );
+        if (isHtml && out.includes('<') && /refresh/i.test(out)) {
+            out = out.replace(META_REFRESH_RE, `$1/${targetIp}/$2`);
+        }
     }
 
     // Strip Cloudflare Web Analytics beacon script to prevent SRI hash mismatch errors
-    out = out.replace(/<script\b[^>]*static\.cloudflareinsights\.com[^>]*>\s*<\/script>/gi, '');
+    if (isHtml && out.includes('<') && /cloudflareinsights/i.test(out)) {
+        out = out.replace(CF_BEACON_RE, '');
+    }
 
     return out;
 }
@@ -208,6 +239,8 @@ function replaceAbsoluteUrls(text, targetIp, req) {
  * @returns {string}
  */
 function rewriteRequestPath(urlPath, proxyBase, targetBase, proxyOrigin = '') {
+    if (!urlPath || !URL_OR_STATE_RE.test(urlPath)) return urlPath;
+
     let out = urlPath;
     const distinctOrigin = proxyOrigin && proxyOrigin !== proxyBase;
 
@@ -233,8 +266,10 @@ function rewriteRequestPath(urlPath, proxyBase, targetBase, proxyOrigin = '') {
     }
 
     // Base64 state
-    out = rewriteBase64State(out, proxyBase, targetBase);
-    if (distinctOrigin) out = rewriteBase64State(out, proxyOrigin, targetBase);
+    if (out.includes('state=')) {
+        out = rewriteBase64State(out, proxyBase, targetBase);
+        if (distinctOrigin) out = rewriteBase64State(out, proxyOrigin, targetBase);
+    }
 
     return out;
 }
@@ -284,29 +319,26 @@ function rewriteLocationHeader(loc, targetIp, targetProto, proxyBase, isHostTarg
     let value = Array.isArray(loc) ? loc[0] : loc;
     if (typeof value !== 'string') return '';
 
-    const escapedTarget = escapeRegex(targetIp);
-    const portOpt       = defaultPortOptional(targetIp);
-    const absRe         = new RegExp(`^(?:https?:)?//${escapedTarget}${portOpt}(?=[/?#]|$)`);
+    const rx = getTargetRegexes(targetIp);
 
     // Absolute or protocol-relative self-URL → proxyBase
-    value = value.replace(absRe, proxyBase);
+    value = value.replace(rx.absLocationRe, proxyBase);
 
     // Root-relative URL (single leading slash, NOT protocol-relative `//host`) → prepend /{targetIp}
-    const hasIpSeg = ipPrefixRegex(targetIp).test(value);
+    const hasIpSeg = rx.ipPrefixRe.test(value);
     if (!isHostTarget && value.startsWith('/') && !value.startsWith('//') && !hasIpSeg) {
         value = `/${targetIp}${value}`;
     }
 
     // URL-encoded query params
-    const encodedTarget = escapeRegex(encodeURIComponent(targetIp));
-    const encodedPortOpt = targetIp.includes(':') ? '' : '(?:%3A(?:80|443))?';
-    value = value.replace(
-        new RegExp(`https?%3A%2F%2F${encodedTarget}${encodedPortOpt}${ENCODED_END_BOUNDARY}`, 'gi'),
-        encodeURIComponent(proxyBase)
-    );
+    if (value.includes(rx.baseHost)) {
+        value = value.replace(rx.encodedTargetRe, encodeURIComponent(proxyBase));
+    }
 
     // Base64 state
-    value = rewriteBase64State(value, `${targetProto}://${targetIp}`, proxyBase);
+    if (value.includes('state=')) {
+        value = rewriteBase64State(value, `${targetProto}://${targetIp}`, proxyBase);
+    }
 
     return value;
 }

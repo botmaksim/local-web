@@ -330,6 +330,54 @@ try {
     assert.strictEqual(rewriter.stripInternalCookies('sp_active_device=192.168.1.1'), null);
   });
 
+  test('replaceAbsoluteUrls fast-path respects contentType and ipPrefixRegex is cached', () => {
+    const req = { headers: { host: 'proxy.example.com', 'x-forwarded-proto': 'https' }, isHostTarget: false };
+    const sample = [
+      'http://192.168.1.1/api',
+      'location = "/"',
+      '<meta http-equiv="refresh" content="0; url=/">',
+      '<script src="https://static.cloudflareinsights.com/beacon.min.js"></script>',
+    ].join(' ');
+
+    const jsOut = rewriter.replaceAbsoluteUrls(sample, '192.168.1.1', req, 'application/javascript');
+    assert(jsOut.includes('https://proxy.example.com/192.168.1.1/api'));
+    assert(jsOut.includes('location = "/192.168.1.1/"'));
+    assert(jsOut.includes('url=/'), 'JS fast-path must skip HTML meta refresh');
+    assert(jsOut.includes('cloudflareinsights'), 'JS fast-path must skip HTML beacon stripping');
+
+    const cssOut = rewriter.replaceAbsoluteUrls(sample, '192.168.1.1', req, 'text/css');
+    assert(cssOut.includes('https://proxy.example.com/192.168.1.1/api'));
+    assert(cssOut.includes('location = "/"'), 'CSS fast-path must skip JS root redirect');
+    assert(cssOut.includes('url=/'), 'CSS fast-path must skip HTML meta refresh');
+
+    const jsonOut = rewriter.replaceAbsoluteUrls(sample, '192.168.1.1', req, 'application/json');
+    assert(jsonOut.includes('https://proxy.example.com/192.168.1.1/api'));
+    assert(jsonOut.includes('location = "/"'), 'JSON fast-path must skip JS root redirect');
+    assert(jsonOut.includes('cloudflareinsights'), 'JSON fast-path must skip HTML beacon stripping');
+
+    const htmlOut = rewriter.replaceAbsoluteUrls(sample, '192.168.1.1', req, 'text/html; charset=utf-8');
+    assert(htmlOut.includes('https://proxy.example.com/192.168.1.1/api'));
+    assert(htmlOut.includes('location = "/192.168.1.1/"'));
+    assert(htmlOut.includes('url=/192.168.1.1/'));
+    assert(!htmlOut.includes('cloudflareinsights'));
+
+    // Cached RegExp reuse + bounded eviction check
+    const r1 = rewriter.ipPrefixRegex('192.168.1.77:8080');
+    const r2 = rewriter.ipPrefixRegex('192.168.1.77:8080');
+    assert.strictEqual(r1, r2, 'ipPrefixRegex should return cached RegExp instance');
+    for (let i = 0; i < 140; i++) {
+      assert(rewriter.ipPrefixRegex(`10.0.0.${i}:80`).test(`/10.0.0.${i}:80/ok`));
+    }
+
+    // rewriteRequestPath fast-path leaves non-URL/non-state strings untouched
+    const pb = 'https://proxy.example.com/192.168.1.1';
+    const tb = 'http://192.168.1.1';
+    assert.strictEqual(
+      rewriter.rewriteRequestPath('/cgi-bin/luci/;stok=abc/admin/status?form=internet', pb, tb, 'https://proxy.example.com'),
+      '/cgi-bin/luci/;stok=abc/admin/status?form=internet'
+    );
+  });
+
   // ── proxy.js resolveDevice ──────────────────────────────────────────────
   console.log('\n── src/proxy.js (resolveDevice) ─────────────────');
 

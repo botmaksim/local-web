@@ -641,6 +641,84 @@ async function main() {
       assert(res.headers['content-length'] === undefined, `unexpected content-length: ${res.headers['content-length']}`);
     });
 
+    await test('Downstream gzip compression, Vary, synthetic ETag, 304 Not Modified, and Set-Cookie omission on static assets', async () => {
+      const gz = await request(`${PROXY_BASE}/${DEVICE_IP}/large.js`, {
+        headers: {
+          'Accept-Encoding': 'gzip, deflate, br',
+          'Cookie': `sp_active_device=${encodeURIComponent(DEVICE_IP)}`,
+        },
+      });
+      assert(gz.status === 200, `status ${gz.status}`);
+      assert(gz.headers['content-encoding'] === 'gzip', `expected gzip, got ${gz.headers['content-encoding']}`);
+      assertIncludes(gz.headers['vary'] || '', 'Accept-Encoding', 'Vary must include Accept-Encoding');
+      assertIncludes(gz.headers['vary'] || '', 'Cookie', 'Vary must include Cookie');
+      assert(!gz.headers['set-cookie'], 'static subrequest with matching sp_active_device must not resend Set-Cookie');
+      assert(parseInt(gz.headers['content-length'], 10) === gz.rawBody.length, 'Content-Length must match compressed body');
+      const etag = gz.headers['etag'] || '';
+      assert(etag.startsWith('W/"sp-'), `expected synthetic weak ETag, got ${etag}`);
+      const inflated = zlib.gunzipSync(gz.rawBody).toString('utf8');
+      assert(gz.rawBody.length < Buffer.byteLength(inflated, 'utf8'), 'gzip body must be smaller than raw');
+      assertNotIncludes(inflated, `http://127.0.0.1:${DEVICE_PORT}`, 'gunzipped JS must have rewritten self-URLs');
+      assertIncludes(inflated, `/${DEVICE_IP}/api/data`, 'gunzipped JS must point to proxy path');
+
+      // Plain request without Accept-Encoding stays uncompressed with identical ETag
+      const plain = await request(`${PROXY_BASE}/${DEVICE_IP}/large.js`);
+      assert(plain.status === 200, `plain status ${plain.status}`);
+      assert(plain.headers['content-encoding'] === undefined, 'must not gzip without Accept-Encoding');
+      assert(plain.headers['etag'] === etag, 'ETag must match between gzip and plain variants');
+      assert(Boolean(plain.headers['set-cookie']), 'missing sp_active_device cookie must be set');
+
+      // Respect gzip;q=0
+      const q0 = await request(`${PROXY_BASE}/${DEVICE_IP}/large.js`, {
+        headers: { 'Accept-Encoding': 'gzip;q=0, identity' },
+      });
+      assert(q0.status === 200 && q0.headers['content-encoding'] === undefined, 'gzip;q=0 must disable gzip');
+
+      // Conditional If-None-Match returns 304 without body or Content-Length
+      const cached = await request(`${PROXY_BASE}/${DEVICE_IP}/large.js`, {
+        headers: {
+          'Accept-Encoding': 'gzip',
+          'If-None-Match': etag,
+          'Cookie': `sp_active_device=${encodeURIComponent(DEVICE_IP)}`,
+        },
+      });
+      assert(cached.status === 304, `expected 304, got ${cached.status}`);
+      assert(cached.headers['content-length'] === undefined, `304 must omit Content-Length, got ${cached.headers['content-length']}`);
+      assert(cached.headers['content-encoding'] === undefined, '304 must omit Content-Encoding');
+      assert(cached.rawBody.length === 0, '304 must have empty body');
+
+      // Wrong ETag returns 200
+      const stale = await request(`${PROXY_BASE}/${DEVICE_IP}/large.js`, {
+        headers: { 'If-None-Match': 'W/"sp-0-deadbeefdeadbeef"' },
+      });
+      assert(stale.status === 200, `expected 200 for non-matching ETag, got ${stale.status}`);
+    });
+
+    await test('Upstream keep-alive reuses TCP socket even when client sends Connection: close', async () => {
+      const socketIds = new Set();
+      for (let i = 0; i < 10; i++) {
+        const res = await request(`${PROXY_BASE}/${DEVICE_IP}/socket-id`, {
+          headers: { Connection: 'close' },
+        });
+        assert(res.status === 200, `req ${i} status ${res.status}`);
+        const data = JSON.parse(res.body);
+        socketIds.add(data.socketId);
+      }
+      assert(socketIds.size <= 2, `expected upstream socket reuse (<=2 sockets), got ${socketIds.size}`);
+    });
+
+    await test('Encrypted-style TP-Link form POST passes through rawBodyParser unchanged', async () => {
+      const encryptedForm = 'data=A1B2C3D4E5F60718293A4B5C&sign=99887766554433221100';
+      const res = await request(`${PROXY_BASE}/${DEVICE_IP}/auth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: encryptedForm,
+      });
+      assert(res.status === 200, `status ${res.status}`);
+      const raw = Buffer.from(JSON.parse(res.body).rawB64, 'base64').toString('utf8');
+      assert(raw === encryptedForm, `expected untouched encrypted form, got ${raw}`);
+    });
+
     // ── Request Body Rewriting & Header Sanitization ────────────────────────
     console.log('\n── Request Body Rewrite & Headers ───────────────');
 

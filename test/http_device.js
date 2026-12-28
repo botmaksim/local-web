@@ -17,6 +17,10 @@ const zlib   = require('zlib');
 const PORT = parseInt(process.env.DEVICE_PORT || '8081', 10);
 const SELF = `http://127.0.0.1:${PORT}`;
 
+let nextSocketId = 1;
+const socketIds = new WeakMap();
+let totalConnections = 0;
+
 function makeRouteHandlers() {
   return {
     'GET /': () => ({
@@ -389,6 +393,25 @@ console.log('[mock] app.js loaded');
       headers: { 'Content-Type': 'text/html; charset=utf-8' },
       body: `<a href="${SELF}/ok">self</a><a href="http://127.0.0.1:${PORT}0/other">other</a>`,
     }),
+
+    'GET /large.js': () => {
+      const chunk = `function helper_ITEM(){return "${SELF}/api/data";}\n`;
+      const body = Array.from({ length: 120 }, (_, i) => chunk.replace('ITEM', i)).join('');
+      return {
+        status: 200,
+        headers: { 'Content-Type': 'application/javascript; charset=utf-8' },
+        body,
+      };
+    },
+
+    'GET /socket-id': (_url, req) => ({
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        socketId: socketIds.get(req.socket) || 0,
+        totalConnections,
+      }),
+    }),
   };
 }
 
@@ -457,6 +480,11 @@ const server = http.createServer((req, res) => {
     res.writeHead(status, headers);
     res.end(body);
   });
+});
+
+server.on('connection', (socket) => {
+  totalConnections++;
+  socketIds.set(socket, nextSocketId++);
 });
 
 // Minimal RFC 6455 WebSocket echo endpoint
