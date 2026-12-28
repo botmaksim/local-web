@@ -58,7 +58,7 @@ function makeRouteHandlers() {
     'GET /styles.css': () => ({
       status: 200,
       headers: { 'Content-Type': 'text/css' },
-      body: 'body { font-family: sans-serif; background: #f5f5f5; } h1 { color: #333; }',
+      body: `body { font-family: sans-serif; background: #f5f5f5 url("${SELF}/logo.png"); } h1 { color: #333; }`,
     }),
 
     'GET /app.js': () => ({
@@ -287,6 +287,7 @@ console.log('[mock] app.js loaded');
   setTimeout(() => { location.href = "/"; }, 3000);
   window.location = "/";
   location.replace("/");
+  location = "/";
 </script>
 </body></html>`,
     }),

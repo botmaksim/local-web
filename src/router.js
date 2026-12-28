@@ -17,10 +17,10 @@
  *   POST   /__smartproxy_api/logout                   – clear auth & session cookies
  */
 
-const crypto = require('crypto');
+const crypto  = require('crypto');
 const express = require('express');
 const { getDevices, saveDevices, isValidIp, isValidHostname, isBlockedIp } = require('./devices');
-const { getTrackedCookies } = require('./cookie-tracker');
+const { getTrackedCookies, clearTrackedCookies } = require('./cookie-tracker');
 const { clearAuthCookies, getAuthDetails } = require('./auth');
 
 // ---------------------------------------------------------------------------
@@ -31,14 +31,30 @@ function isPlainObject(val) {
     return val !== null && typeof val === 'object' && !Array.isArray(val);
 }
 
+function isHttpsRequest(req) {
+    if (req.secure) return true;
+    const rawProto = req.headers['x-forwarded-proto'];
+    return typeof rawProto === 'string' &&
+        rawProto.split(',')[0].trim().toLowerCase() === 'https';
+}
+
+function clearDeviceCookie(res, name, isHttps) {
+    res.clearCookie(name, { path: '/' });
+    if (isHttps) {
+        res.clearCookie(name, { path: '/', secure: true, sameSite: 'lax' });
+        res.clearCookie(name, { path: '/', secure: true, sameSite: 'none' });
+    }
+}
+
 function validateDeviceFields({ name, ip, protocol, host }, isUpdate = false) {
     if (!isUpdate || name !== undefined) {
         if (!name || typeof name !== 'string' || name.trim().length === 0)
             return 'Invalid name';
     }
     if (!isUpdate || ip !== undefined) {
-        if (!isValidIp(ip))  return 'Invalid IP address';
-        if (isBlockedIp(ip)) return 'Blocked IP address';
+        const cleanIp = typeof ip === 'string' ? ip.trim() : ip;
+        if (!isValidIp(cleanIp))  return 'Invalid IP address';
+        if (isBlockedIp(cleanIp)) return 'Blocked IP address';
     }
     if (!isUpdate || protocol !== undefined) {
         if (!['http', 'https'].includes(protocol))
@@ -68,11 +84,12 @@ devicesRouter.post('/', (req, res) => {
     const err = validateDeviceFields({ name, ip, protocol, host });
     if (err) return res.status(400).json({ error: err });
 
+    const cleanIp = ip.trim();
     const devices = getDevices();
     const newDevice = {
         id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
         name: name.trim(),
-        ip,
+        ip: cleanIp,
         protocol,
         ...(typeof host === 'string' && host.trim() ? { host: host.trim().toLowerCase() } : {}),
     };
@@ -126,10 +143,13 @@ devicesRouter.put('/:id', (req, res) => {
     const idx = devices.findIndex(d => d.id === req.params.id);
     if (idx === -1) return res.status(404).json({ error: 'Device not found' });
 
+    const previousIp = devices[idx].ip;
+    const cleanIp = ip !== undefined ? ip.trim() : undefined;
+
     const updated = {
         ...devices[idx],
         ...(name     !== undefined && { name: name.trim() }),
-        ...(ip       !== undefined && { ip }),
+        ...(cleanIp  !== undefined && { ip: cleanIp }),
         ...(protocol !== undefined && { protocol }),
     };
 
@@ -147,16 +167,26 @@ devicesRouter.put('/:id', (req, res) => {
         return res.status(500).json({ error: 'Failed to save device' });
     }
 
+    if (cleanIp !== undefined && cleanIp !== previousIp && !nextDevices.some(d => d.ip === previousIp)) {
+        clearTrackedCookies(previousIp);
+    }
+
     res.json(updated);
 });
 
 devicesRouter.delete('/:id', (req, res) => {
     const devices = getDevices();
+    const removed = devices.filter(d => d.id === req.params.id);
     const nextDevices = devices.filter(d => d.id !== req.params.id);
     try {
         saveDevices(nextDevices);
     } catch {
         return res.status(500).json({ error: 'Failed to save' });
+    }
+    for (const dev of removed) {
+        if (!nextDevices.some(d => d.ip === dev.ip)) {
+            clearTrackedCookies(dev.ip);
+        }
     }
     res.json({ success: true });
 });
@@ -166,6 +196,7 @@ devicesRouter.post('/:id/clear-cookies', (req, res) => {
     const device = devices.find(d => d.id === req.params.id);
     if (!device) return res.status(404).json({ error: 'Device not found' });
 
+    const isHttps = isHttpsRequest(req);
     const otherTracked = new Set();
     devices.forEach(d => {
         if (d.id !== device.id) {
@@ -178,7 +209,7 @@ devicesRouter.post('/:id/clear-cookies', (req, res) => {
     // Clear tracked cookies for THIS device
     const thisTracked = getTrackedCookies(device.ip);
     thisTracked.forEach(k => {
-        res.clearCookie(k, { path: '/' });
+        clearDeviceCookie(res, k, isHttps);
         clearedCount++;
     });
 
@@ -190,13 +221,13 @@ devicesRouter.post('/:id/clear-cookies', (req, res) => {
                 if (kLower.startsWith('cf_') || kLower.startsWith('__cf')) {
                     return; // Protect Cloudflare Access / Zero Trust cookies
                 }
-                res.clearCookie(k, { path: '/' });
+                clearDeviceCookie(res, k, isHttps);
                 clearedCount++;
             }
         });
     }
 
-    res.clearCookie('sp_active_device', { path: '/' });
+    clearDeviceCookie(res, 'sp_active_device', isHttps);
     clearedCount++;
 
     res.json({ success: true, cleared: clearedCount });
@@ -222,6 +253,16 @@ apiRouter.post('/logout', (req, res) => {
 
 apiRouter.use((_req, res) => {
     res.status(404).json({ error: 'Not Found' });
+});
+
+apiRouter.use((err, _req, res, _next) => {
+    if (err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError)) {
+        return res.status(400).json({ error: 'Invalid JSON payload' });
+    }
+    if (err && err.type === 'entity.too.large') {
+        return res.status(413).json({ error: 'Payload Too Large' });
+    }
+    return res.status(err?.statusCode || 500).json({ error: 'Internal Server Error' });
 });
 
 module.exports = apiRouter;

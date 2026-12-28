@@ -1,5 +1,6 @@
 # Smart Proxy Gateway: Centralized Reverse Proxy & Netmap Dashboard
 
+[![CI](https://github.com/botmaksim/local-web/actions/workflows/ci.yml/badge.svg)](https://github.com/botmaksim/local-web/actions/workflows/ci.yml)
 [![Node.js 22+](https://img.shields.io/badge/Node.js-22%2B-green.svg)](https://nodejs.org/)
 [![Express](https://img.shields.io/badge/Express-5.x-black.svg)](https://expressjs.com/)
 [![Docker](https://img.shields.io/badge/Docker-Containerized-blue.svg)](https://docker.com/)
@@ -84,6 +85,7 @@ cd frontend && npm run lint && npm run build
 
 ```text
 local-web/
+├── .github/workflows/ci.yml # GitHub Actions CI pipeline (lint, tests, Docker build)
 ├── Dockerfile               # Multi-stage production container definition
 ├── docker-compose.yml       # Container deployment specification (port 9091)
 ├── server.js                # Express app entrypoint and WebSocket upgrade binding

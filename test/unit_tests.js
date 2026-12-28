@@ -149,13 +149,17 @@ try {
   // ── cookie-tracker.js ───────────────────────────────────────────────────
   console.log('\n── src/cookie-tracker.js ────────────────────────');
 
-  test('trackCookies persists unique cookie names per device', () => {
+  test('trackCookies persists unique cookie names per device and clearTrackedCookies removes them', () => {
     trackerMod.resetCookieTrackerCache();
     trackerMod.trackCookies('192.168.1.1', ['sid=123; Path=/', 'sid=456; HttpOnly', 'lang=en']);
     assert.deepStrictEqual(trackerMod.getTrackedCookies('192.168.1.1'), ['sid', 'lang']);
 
     trackerMod.resetCookieTrackerCache();
     assert.deepStrictEqual(trackerMod.getTrackedCookies('192.168.1.1'), ['sid', 'lang']);
+
+    trackerMod.clearTrackedCookies('192.168.1.1');
+    trackerMod.resetCookieTrackerCache();
+    assert.deepStrictEqual(trackerMod.getTrackedCookies('192.168.1.1'), []);
   });
 
   // ── auth.js ─────────────────────────────────────────────────────────────
@@ -231,21 +235,27 @@ try {
     assert.strictEqual(decoded.clientId, 'https://proxy.example.com/192.168.100.10/');
   });
 
-  test('replaceAbsoluteUrls respects IP/port boundaries and strips CF insights', () => {
+  test('replaceAbsoluteUrls respects IP/port boundaries, protocol-relative URLs, bare location="/", and strips CF insights', () => {
     const req = { headers: { host: 'proxy.example.com', 'x-forwarded-proto': 'https, http' }, isHostTarget: false };
     const input = [
       'http://192.168.1.1/a',
+      '//192.168.1.1/proto-rel',
       'http://192.168.1.10/b',
       'http%3A%2F%2F192.168.1.1%2Fc',
       'http:\\/\\/192.168.1.1\\/d',
+      'location = "/"',
+      'my_location = "/"',
       '<meta http-equiv="refresh" content="0; url=/">',
       '<script defer src="https://static.cloudflareinsights.com/beacon.min.js" integrity="sha512-abc"></script>',
     ].join(' ');
     const out = rewriter.replaceAbsoluteUrls(input, '192.168.1.1', req);
     assert(out.includes('https://proxy.example.com/192.168.1.1/a'));
+    assert(out.includes('https://proxy.example.com/192.168.1.1/proto-rel'), 'protocol-relative self URL must rewrite');
     assert(out.includes('http://192.168.1.10/b'), 'must not rewrite 192.168.1.10');
     assert(out.includes(encodeURIComponent('https://proxy.example.com/192.168.1.1') + '%2Fc'));
     assert(out.includes('https:\\/\\/proxy.example.com\\/192.168.1.1\\/d'));
+    assert(out.includes('location = "/192.168.1.1/"'), 'bare location="/" must rewrite');
+    assert(out.includes('my_location = "/"'), 'identifier ending in _location must NOT rewrite');
     assert(out.includes('url=/192.168.1.1/'));
     assert(!out.includes('cloudflareinsights'));
   });
@@ -279,10 +289,18 @@ try {
     assert.strictEqual(out.count, 3);
   });
 
-  test('rewriteLocationHeader avoids prefix collisions and handles hostTarget', () => {
+  test('rewriteLocationHeader avoids prefix collisions, protocol-relative corruption, and handles hostTarget', () => {
     assert.strictEqual(
       rewriter.rewriteLocationHeader('http://192.168.1.10/login', '192.168.1.1', 'http', 'http://proxy/192.168.1.1', false),
       'http://192.168.1.10/login'
+    );
+    assert.strictEqual(
+      rewriter.rewriteLocationHeader('//example.com/sso', '192.168.1.1', 'http', 'http://proxy/192.168.1.1', false),
+      '//example.com/sso'
+    );
+    assert.strictEqual(
+      rewriter.rewriteLocationHeader('//192.168.1.1/dashboard', '192.168.1.1', 'http', 'http://proxy/192.168.1.1', false),
+      'http://proxy/192.168.1.1/dashboard'
     );
     assert.strictEqual(
       rewriter.rewriteLocationHeader('/192.168.1.10/login', '192.168.1.1', 'http', 'http://proxy/192.168.1.1', false),

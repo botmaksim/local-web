@@ -8,13 +8,14 @@
  * Request flow:
  *   1.  proxyRouter (Express middleware) runs first.
  *       - Explicit /{registeredIp}/… URLs route straight to that device (403 if unregistered).
+ *       - Bare HTML navigation GET /{registeredIp} redirects 302 → /{registeredIp}/ so relative assets resolve properly.
  *       - Otherwise Host / Referer / `sp_active_device` / single-device heuristic resolves target.
  *       - Dashboard root `/` and static assets in frontend/dist are bypassed to Express SPA.
  *   2.  HPM `router` reads `req.spTarget` or resolves target for WebSocket upgrades,
- *       throwing 403/404 errors instead of connecting to an unintended fallback port.
- *   3.  `pathRewrite` strips leading /{ip} and restores proxy URLs inside query strings.
+ *       throwing 403/404/508 errors instead of connecting to an unintended fallback port.
+ *   3.  `pathRewrite` strips leading /{ip} (literal or URL-encoded) and restores proxy URLs inside query strings.
  *   4.  `proxyReq` / `proxyReqWs` isolate cookies on device switches and rewrite headers.
- *   5.  `proxyRes` rewrites Location, Set-Cookie, and uncompressed HTML/JS/JSON bodies.
+ *   5.  `proxyRes` rewrites Location, Set-Cookie, and uncompressed HTML/CSS/JS/JSON bodies.
  */
 
 const express = require('express');
@@ -26,12 +27,13 @@ const {
     getDevices,
     extractTargetFromUrl,
     isValidIp,
+    isBlockedIp,
     matchDeviceByHost,
     resolveDeviceByIpSegment,
 } = require('./devices');
 const { trackCookies } = require('./cookie-tracker');
 const {
-    escapeRegex,
+    ipPrefixRegex,
     proxyOriginUrl,
     proxyBaseUrl,
     replaceAbsoluteUrls,
@@ -47,10 +49,11 @@ const log = (level, msg) =>
 
 const FRONTEND_DIST = path.join(__dirname, '..', 'frontend', 'dist');
 
-const DEVICE_FILE_EXT_RE = /\.(asp|cgi|php|htm|xml|json)$/i;
-const DEVICE_PREFIX_RE   = /^\/(html|cgi-bin|webserver|api)\//i;
-const MAX_REWRITE_BYTES  = 20 * 1024 * 1024; // 20 MB cap for in-memory text rewriting
+const DEVICE_FILE_EXT_RE          = /\.(asp|cgi|php|htm|xml|json)$/i;
+const DEVICE_PREFIX_RE            = /^\/(html|cgi-bin|webserver|api)\//i;
+const MAX_REWRITE_BYTES           = 20 * 1024 * 1024; // 20 MB cap for in-memory text rewriting
 const MAX_MULTIPART_REWRITE_BYTES = 256 * 1024;
+const MAX_PROXY_HOPS              = 2;
 
 // ---------------------------------------------------------------------------
 // Headers stripped before forwarding to upstream devices.
@@ -81,7 +84,7 @@ function isDeviceLikePath(reqPath) {
 
 function hasIpPrefix(urlPath, ip) {
     if (!urlPath || !ip) return false;
-    return new RegExp(`^/${escapeRegex(ip)}(?=[/?#]|$)`).test(urlPath);
+    return ipPrefixRegex(ip).test(urlPath);
 }
 
 function isDashboardStaticFile(reqPath) {
@@ -135,11 +138,18 @@ function applyTargetReferer(proxyReq, targetIp, targetBase) {
     if (!referer) return;
     try {
         const u = new URL(String(referer));
-        const rPath = u.pathname.replace(new RegExp(`^/${escapeRegex(targetIp)}(?=[/?#]|$)`), '') || '/';
+        const rPath = u.pathname.replace(ipPrefixRegex(targetIp), '') || '/';
         proxyReq.setHeader('referer', `${targetBase}${rPath}${u.search}`);
     } catch {
         proxyReq.setHeader('referer', `${targetBase}/`);
     }
+}
+
+function errorLabelForStatus(statusCode) {
+    if (statusCode === 403) return { label: 'Forbidden', statusText: '403 Forbidden' };
+    if (statusCode === 404) return { label: 'Not Found', statusText: '404 Not Found' };
+    if (statusCode === 508) return { label: 'Loop Detected', statusText: '508 Loop Detected' };
+    return { label: 'Bad Gateway', statusText: '502 Bad Gateway' };
 }
 
 /**
@@ -204,7 +214,19 @@ const proxy = createProxyMiddleware({
     target: 'http://127.0.0.1',
 
     router: (req) => {
+        const hopCount = parseInt(req.headers['x-smartproxy-hop'] || '0', 10) || 0;
+        if (hopCount >= MAX_PROXY_HOPS) {
+            const err = new Error('Proxy loop back to Smart Proxy detected');
+            err.statusCode = 508;
+            throw err;
+        }
+
         if (req.spTarget) {
+            if (isBlockedIp(req.spTarget.ip)) {
+                const err = new Error('Forbidden: blocked IP address');
+                err.statusCode = 403;
+                throw err;
+            }
             return `${req.spTarget.protocol}://${req.spTarget.ip}`;
         }
 
@@ -223,6 +245,11 @@ const proxy = createProxyMiddleware({
         if (!target) {
             const err = new Error('No target device found');
             err.statusCode = 404;
+            throw err;
+        }
+        if (isBlockedIp(target.ip)) {
+            const err = new Error('Forbidden: blocked IP address');
+            err.statusCode = 403;
             throw err;
         }
 
@@ -244,7 +271,7 @@ const proxy = createProxyMiddleware({
         let newPath = urlPath;
 
         if (target) {
-            newPath = newPath.replace(new RegExp(`^/${escapeRegex(target.ip)}(?=[/?#]|$)`), '') || '/';
+            newPath = newPath.replace(ipPrefixRegex(target.ip), '') || '/';
             if (!newPath.startsWith('/')) newPath = '/' + newPath;
 
             const pb = proxyBaseUrl(req, target.ip);
@@ -252,9 +279,10 @@ const proxy = createProxyMiddleware({
             const po = proxyOriginUrl(req);
             newPath = rewriteRequestPath(newPath, pb, tb, po);
         } else {
-            const first = urlPath.split(/[?#]/)[0].split('/').filter(Boolean)[0] || '';
+            let first = urlPath.split(/[?#]/)[0].split('/').filter(Boolean)[0] || '';
+            try { first = decodeURIComponent(first); } catch {}
             if (isValidIp(first)) {
-                newPath = urlPath.replace(new RegExp(`^/${escapeRegex(first)}(?=[/?#]|$)`), '') || '/';
+                newPath = urlPath.replace(ipPrefixRegex(first), '') || '/';
                 if (!newPath.startsWith('/')) newPath = '/' + newPath;
             }
         }
@@ -265,6 +293,8 @@ const proxy = createProxyMiddleware({
         // ── Outgoing HTTP request ────────────────────────────────────────────
         proxyReq: (proxyReq, req) => {
             STRIP_HEADERS.forEach(h => proxyReq.removeHeader(h));
+            const prevHop = parseInt(req.headers['x-smartproxy-hop'] || '0', 10) || 0;
+            proxyReq.setHeader('x-smartproxy-hop', String(prevHop + 1));
 
             const target = req.spTarget;
             if (!target) return;
@@ -272,12 +302,8 @@ const proxy = createProxyMiddleware({
             const { ip: targetIp, protocol: targetProtocol } = target;
             applyCookieIsolation(proxyReq, req, targetIp);
 
-            const targetBase  = `${targetProtocol}://${targetIp}`;
-            const proxyBase   = proxyBaseUrl(req, targetIp);
-            const proxyOrigin = proxyOriginUrl(req);
-
+            const targetBase = `${targetProtocol}://${targetIp}`;
             proxyReq.setHeader('host', targetIp);
-            proxyReq.path = rewriteRequestPath(proxyReq.path, proxyBase, targetBase, proxyOrigin);
 
             if (proxyReq.getHeader('origin')) {
                 proxyReq.setHeader('origin', targetBase);
@@ -288,9 +314,11 @@ const proxy = createProxyMiddleware({
         // ── Outgoing WebSocket ───────────────────────────────────────────────
         proxyReqWs: (proxyReq, req, socket) => {
             STRIP_HEADERS.forEach(h => proxyReq.removeHeader(h));
+            const prevHop = parseInt(req.headers['x-smartproxy-hop'] || '0', 10) || 0;
+            proxyReq.setHeader('x-smartproxy-hop', String(prevHop + 1));
 
             const target = req.spTarget || resolveDevice(req, getDevices());
-            if (!target) {
+            if (!target || isBlockedIp(target.ip)) {
                 log('WS', 'No valid WS target device found — aborting');
                 socket.destroy();
                 return;
@@ -346,6 +374,12 @@ const proxy = createProxyMiddleware({
             const spCookie = `sp_active_device=${encodeURIComponent(targetIp)}; Path=/; Max-Age=2592000; SameSite=Lax${secureFlag}`;
             headers['set-cookie'] = [...deviceCookies, spCookie];
 
+            // Ensure shared caches / CDNs never mix responses across different device sessions
+            const existingVary = headers['vary'] ? String(headers['vary']) : '';
+            if (!/\bcookie\b/i.test(existingVary) && existingVary.trim() !== '*') {
+                headers['vary'] = existingVary ? `${existingVary}, Cookie` : 'Cookie';
+            }
+
             // Node's HTTP client already de-chunks responses
             delete headers['transfer-encoding'];
 
@@ -368,6 +402,7 @@ const proxy = createProxyMiddleware({
 
             const isRewritable = !isCompressed && !tooLarge && (
                 contentType.includes('text/html') ||
+                contentType.includes('text/css') ||
                 contentType.includes('javascript') ||
                 contentType.includes('json')
             );
@@ -415,6 +450,9 @@ const proxy = createProxyMiddleware({
                 const rewritten = Buffer.from(body, 'utf8');
                 delete headers['etag'];
                 delete headers['content-md5'];
+                if (contentType.includes('text/html')) {
+                    headers['cache-control'] = 'private, no-cache';
+                }
                 headers['content-length'] = String(rewritten.length);
                 res.writeHead(status, headers);
                 res.end(rewritten);
@@ -425,14 +463,12 @@ const proxy = createProxyMiddleware({
         error: (err, req, res) => {
             log('ERROR', `Proxy error for ${req.originalUrl || req.url || ''}: ${err.message}`);
             const statusCode = err.statusCode || 502;
+            const { label, statusText } = errorLabelForStatus(statusCode);
             if (res.headersSent) return;
             if (typeof res.status === 'function') {
-                const label = statusCode === 403 ? 'Forbidden' : statusCode === 404 ? 'Not Found' : 'Bad Gateway';
                 res.status(statusCode).json({ error: label, message: err.message });
             } else if (res.writable) {
-                const statusText = statusCode === 403 ? '403 Forbidden' : statusCode === 404 ? '404 Not Found' : '502 Bad Gateway';
                 res.end(`HTTP/1.1 ${statusText}\r\nConnection: close\r\n\r\n`);
-                if (typeof res.destroy === 'function') res.destroy();
             }
         },
     },
@@ -446,7 +482,7 @@ const proxy = createProxyMiddleware({
  * proxyRouter decides how each request is handled:
  *
  *  1.  /__smartproxy_api/ → skip to the API router (next())
- *  2.  /{registeredIp}/…  → body-parse if needed, then proxy (403 if unregistered IP)
+ *  2.  /{registeredIp}/…  → body-parse if needed, then proxy (403 if unregistered/blocked IP)
  *  3.  Host / Referer / cookie identifies a device:
  *        - Path is `/` (without device referer / host target) OR dashboard static file → SPA
  *        - Otherwise → prepend /{ip} to req.url and proxy
@@ -455,8 +491,18 @@ const proxy = createProxyMiddleware({
 function proxyRouter(req, res, next) {
     if (req.path.startsWith('/__smartproxy_api/')) return next();
 
-    const devices      = getDevices();
-    const firstSegment = req.path.split('/').filter(Boolean)[0] || '';
+    const hopCount = parseInt(req.headers['x-smartproxy-hop'] || '0', 10) || 0;
+    if (hopCount >= MAX_PROXY_HOPS) {
+        return res.status(508).json({
+            error: 'Loop Detected',
+            message: 'Proxy loop back to Smart Proxy detected',
+        });
+    }
+
+    const devices    = getDevices();
+    const rawSegment = req.path.split('/').filter(Boolean)[0] || '';
+    let firstSegment = rawSegment;
+    try { firstSegment = decodeURIComponent(rawSegment); } catch {}
 
     let targetDevice = null;
     let urlPrefix    = '';
@@ -467,6 +513,19 @@ function proxyRouter(req, res, next) {
         if (!device) {
             return res.status(403).json({ error: 'Forbidden: device not registered' });
         }
+
+        // Redirect bare browser navigation `GET /{ip}` → `/{ip}/` so relative URLs resolve under `/{ip}/`
+        const rawPathOnly = (req.originalUrl || req.url || '').split(/[?#]/)[0];
+        const isBareRoot = !rawPathOnly.endsWith('/') && rawPathOnly.split('/').filter(Boolean).length === 1;
+        const isHtmlNav = req.headers['sec-fetch-mode'] === 'navigate' ||
+            /\btext\/html\b/i.test(req.headers.accept || '');
+        if ((req.method === 'GET' || req.method === 'HEAD') && isBareRoot && isHtmlNav) {
+            const rawUrl = req.originalUrl || req.url || '';
+            const qIdx = rawUrl.indexOf('?');
+            const search = qIdx !== -1 ? rawUrl.slice(qIdx) : '';
+            return res.redirect(302, `/${device.ip}/${search}`);
+        }
+
         targetDevice = device;
     } else {
         // ── Case 2: no IP prefix — check Host / Referer / cookie via resolveDevice
@@ -499,24 +558,30 @@ function proxyRouter(req, res, next) {
     }
 
     if (targetDevice) {
+        if (isBlockedIp(targetDevice.ip)) {
+            return res.status(403).json({ error: 'Forbidden: blocked IP address' });
+        }
+
         req.spTarget = targetDevice;
         if (urlPrefix && !hasIpPrefix(req.url, targetDevice.ip)) {
             // Silently prepend IP prefix internally; 307 redirects break XHR POSTs with CORS errors
             req.url = `${urlPrefix}${req.url}`;
         }
 
+        const methodCanHaveBody = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
         const ct = (req.headers['content-type'] || '').toLowerCase();
         const declaredLen = parseInt(req.headers['content-length'] || '0', 10);
         const isSmallMultipart = ct.includes('multipart/form-data') &&
             (req.path.includes('/auth/') || (Number.isFinite(declaredLen) && declaredLen > 0 && declaredLen <= MAX_MULTIPART_REWRITE_BYTES));
 
-        const needsBodyParse =
+        const needsBodyParse = methodCanHaveBody && (
             ct.includes('application/json') ||
             ct.includes('+json') ||
             ct.includes('application/x-www-form-urlencoded') ||
             isSmallMultipart ||
             req.path.includes('/auth/login_flow') ||
-            req.path.includes('/auth/token');
+            req.path.includes('/auth/token')
+        );
 
         if (needsBodyParse) {
             let parser;
@@ -602,7 +667,9 @@ function patchReqStream(req, bodyBuf) {
     req.pause          = ()     => { stream.pause(); return req; };
     req.read           = (...a) => stream.read(...a);
 
-    req.headers['content-length'] = String(bodyBuf.length);
+    if (bodyBuf.length > 0 || req.headers['content-length'] !== undefined || req.headers['transfer-encoding'] !== undefined) {
+        req.headers['content-length'] = String(bodyBuf.length);
+    }
     delete req.headers['transfer-encoding'];
 }
 

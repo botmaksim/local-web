@@ -93,9 +93,22 @@ function getTrackedCookies(ip) {
     return keys ? Array.from(keys) : [];
 }
 
+function clearTrackedCookies(ip) {
+    if (!ip) return;
+    ensureLoaded();
+    if (deviceCookieKeys.delete(ip)) {
+        save();
+    }
+}
+
 function resetCookieTrackerCache() {
     loadedFile = null;
     deviceCookieKeys = new Map();
 }
 
-module.exports = { trackCookies, getTrackedCookies, resetCookieTrackerCache };
+module.exports = {
+    trackCookies,
+    getTrackedCookies,
+    clearTrackedCookies,
+    resetCookieTrackerCache,
+};

@@ -33,6 +33,7 @@ function App() {
   const [editName, setEditName] = useState('');
   const [editIp, setEditIp] = useState('');
   const [editProtocol, setEditProtocol] = useState('http');
+  const [savingEdit, setSavingEdit] = useState(false);
 
   // Drag & Drop state
   const [draggedId, setDraggedId] = useState(null);
@@ -107,7 +108,10 @@ function App() {
   // ─── Add ─────────────────────────────────────────────────────────────────
   const handleAdd = async (e) => {
     e.preventDefault();
-    if (!name.trim() || !ip.trim()) return;
+    if (!name.trim() || !ip.trim()) {
+      setError('Заполните имя и IP-адрес устройства');
+      return;
+    }
     setAdding(true);
     try {
       const res = await fetch(API_URL, {
@@ -122,6 +126,7 @@ function App() {
       setName('');
       setIp('');
       setProtocol('http');
+      setError(null);
       await fetchDevices();
     } catch (err) {
       setError(err.message);
@@ -136,6 +141,7 @@ function App() {
     try {
       const res = await fetch(`${API_URL}/${id}`, { method: 'DELETE' });
       if (!res.ok) throw new Error(`Server error ${res.status}`);
+      if (editingId === id) setEditingId(null);
       await fetchDevices();
     } catch (err) {
       setError(err.message);
@@ -239,7 +245,12 @@ function App() {
   const cancelEdit = () => setEditingId(null);
 
   const saveEdit = async (id) => {
-    if (!editName.trim() || !editIp.trim()) return;
+    if (savingEdit) return;
+    if (!editName.trim() || !editIp.trim()) {
+      setError('Заполните имя и IP-адрес устройства');
+      return;
+    }
+    setSavingEdit(true);
     try {
       const res = await fetch(`${API_URL}/${id}`, {
         method: 'PUT',
@@ -251,9 +262,12 @@ function App() {
         throw new Error(body.error || `Server error ${res.status}`);
       }
       setEditingId(null);
+      setError(null);
       await fetchDevices();
     } catch (err) {
       setError(err.message);
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -266,7 +280,7 @@ function App() {
   }, []);
 
   const handlePointerDown = (e, id, index) => {
-    if (isDropping) return;
+    if (isDropping || dragRef.current.pointerId !== null) return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     if (e.target.closest('button, a, input, select')) return;
 
@@ -598,8 +612,8 @@ function App() {
                     />
                   </div>
                   <div className="card-actions">
-                    <button type="submit" className="btn-open">Сохранить</button>
-                    <button type="button" onClick={cancelEdit} className="btn-del">Отмена</button>
+                    <button type="submit" className="btn-open" disabled={savingEdit}>Сохранить</button>
+                    <button type="button" onClick={cancelEdit} className="btn-del" disabled={savingEdit}>Отмена</button>
                   </div>
                 </form>
               );

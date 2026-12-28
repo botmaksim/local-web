@@ -460,10 +460,18 @@ async function main() {
       assert(!list.some(x => x.id === d.id), 'device still present');
     });
 
-    await test('Unknown /__smartproxy_api/* route returns 404 JSON', async () => {
+    await test('Unknown /__smartproxy_api/* route returns 404 JSON and malformed JSON returns 400 JSON', async () => {
       const res = await request(`${PROXY_BASE}/__smartproxy_api/nonexistent`);
       assert(res.status === 404, `expected 404, got ${res.status}`);
       assert(JSON.parse(res.body).error === 'Not Found', 'expected JSON Not Found');
+
+      const badJson = await request(`${PROXY_BASE}/__smartproxy_api/devices`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{broken-json',
+      });
+      assert(badJson.status === 400, `expected 400, got ${badJson.status}`);
+      assert(JSON.parse(badJson.body).error === 'Invalid JSON payload', `expected JSON error, got ${badJson.body}`);
     });
 
     await test('POST /__smartproxy_api/logout clears Cloudflare and auth cookies and returns teamLogoutUrl', async () => {
@@ -521,9 +529,12 @@ async function main() {
       assert(evil2.status === 302 && evil2.headers['location'] === '/', `protocol-relative open redirect not blocked: ${evil2.headers['location']}`);
     });
 
-    await test('Unregistered IP returns 403', async () => {
+    await test('Unregistered IP returns 403 (both literal and URL-encoded %3A port)', async () => {
       const res = await request(`${PROXY_BASE}/10.0.0.99/`);
       assert(res.status === 403, `expected 403, got ${res.status}`);
+
+      const encRes = await request(`${PROXY_BASE}/10.0.0.99%3A8080/`);
+      assert(encRes.status === 403, `expected 403 for URL-encoded IP:port, got ${encRes.status}`);
     });
 
     // ── Proxy / URL Rewriting tests ─────────────────────────────────────────
@@ -540,10 +551,20 @@ async function main() {
       assertNotIncludes(res.body, 'Mock LAN Device', 'dashboard must not be hijacked by single registered device');
     });
 
-    await test('Proxy returns 200 for registered device root', async () => {
+    await test('Proxy returns 200 for registered device root, redirects bare HTML nav /{ip} → /{ip}/, and supports %3A port paths', async () => {
       const res = await request(`${PROXY_BASE}/${DEVICE_IP}/`);
       assert(res.status === 200, `status ${res.status}`);
       assertIncludes(res.headers['content-type'], 'text/html');
+      assertIncludes(res.headers['cache-control'] || '', 'private', 'HTML should set private Cache-Control');
+      assertIncludes(res.headers['vary'] || '', 'Cookie', 'Proxied responses should vary on Cookie');
+
+      const bareNav = await request(`${PROXY_BASE}/${DEVICE_IP}?tab=1`, {
+        headers: { Accept: 'text/html' },
+      });
+      assert(bareNav.status === 302 && bareNav.headers['location'] === `/${DEVICE_IP}/?tab=1`, `expected 302 to /${DEVICE_IP}/?tab=1, got ${bareNav.status} ${bareNav.headers['location']}`);
+
+      const encodedPath = await request(`${PROXY_BASE}/${encodeURIComponent(DEVICE_IP)}/dashboard`);
+      assert(encodedPath.status === 200 && encodedPath.body.includes('Dashboard'), `encoded %3A port path failed: ${encodedPath.status}`);
     });
 
     await test('Absolute self-URL in href is rewritten', async () => {
@@ -594,10 +615,12 @@ async function main() {
       assertIncludes(res.body, `/${DEVICE_IP}`, 'JSON body');
     });
 
-    await test('Static CSS asset and binary PNG are served by proxy', async () => {
+    await test('Static CSS asset (with rewritten URLs) and binary PNG are served by proxy', async () => {
       const css = await request(`${PROXY_BASE}/${DEVICE_IP}/styles.css`);
       assert(css.status === 200, `css status ${css.status}`);
       assertIncludes(css.headers['content-type'], 'text/css');
+      assertNotIncludes(css.body, `http://127.0.0.1:${DEVICE_PORT}`, 'CSS absolute URL must be rewritten');
+      assertIncludes(css.body, `/${DEVICE_IP}/logo.png`, 'CSS must contain rewritten proxy asset URL');
 
       const png = await request(`${PROXY_BASE}/${DEVICE_IP}/logo.png`);
       assert(png.status === 200, `png status ${png.status}`);
@@ -683,10 +706,11 @@ async function main() {
       assert(parsed.sha256 === expectedSha, `binary corrupted: ${parsed.sha256} !== ${expectedSha}`);
     });
 
-    await test('Upstream receives stripped X-Forwarded/CF headers, rewritten Origin, and clean Cookie', async () => {
+    await test('Upstream receives stripped X-Forwarded/CF headers, rewritten Origin, clean Cookie, and no injected Content-Length on GET', async () => {
       const res = await request(`${PROXY_BASE}/${DEVICE_IP}/echo-headers`, {
         headers: {
           'Origin': PROXY_BASE,
+          'Content-Type': 'application/json',
           'X-Forwarded-For': '1.2.3.4',
           'CF-Connecting-IP': '1.2.3.4',
           'Cookie': `CF_Authorization=bigjwt; sp_active_device=${encodeURIComponent(DEVICE_IP)}; dev_tok=xyz`,
@@ -695,11 +719,19 @@ async function main() {
       assert(res.status === 200, `status ${res.status}`);
       const data = JSON.parse(res.body);
       assert(data.originMatchesSelf === true, `expected Origin=${DEVICE_IP}, got ${data.headers.origin}`);
+      assert(data.headers['content-length'] === undefined, 'GET must not have injected Content-Length');
       assert(!data.headers['x-forwarded-for'], 'x-forwarded-for leaked');
       assert(!data.headers['cf-connecting-ip'], 'cf-connecting-ip leaked');
       assertIncludes(data.headers.cookie || '', 'dev_tok=xyz', 'device cookie must remain');
       assertNotIncludes(data.headers.cookie || '', 'CF_Authorization', 'CF_Authorization must be stripped');
       assertNotIncludes(data.headers.cookie || '', 'sp_active_device', 'sp_active_device must be stripped');
+    });
+
+    await test('Self-proxy loop protection returns 508 Loop Detected', async () => {
+      const selfDev = await addDevice('SelfLoop', `127.0.0.1:${PROXY_PORT}`, 'http');
+      const res = await request(`${PROXY_BASE}/127.0.0.1:${PROXY_PORT}/127.0.0.1:${PROXY_PORT}/`);
+      assert(res.status === 508, `expected 508 Loop Detected, got ${res.status}`);
+      await deleteDevice(selfDev.id);
     });
 
     await test('Malformed JSON body and small multipart without host pass through gracefully', async () => {
@@ -918,6 +950,17 @@ async function main() {
       assert(cookies.some(c => c.startsWith('session=')), 'tracked device cookie must be cleared');
       assert(cookies.some(c => c.startsWith('custom_js_cookie=')), 'unknown non-CF cookie must be cleared');
       assert(!cookies.some(c => c.startsWith('CF_Authorization=')), 'CF_Authorization must NOT be cleared');
+
+      // Over HTTPS (X-Forwarded-Proto: https), clear-cookies must also emit Secure clear headers
+      const httpsClear = await request(`${PROXY_BASE}/__smartproxy_api/devices/${createdDevice.id}/clear-cookies`, {
+        method: 'POST',
+        headers: {
+          'X-Forwarded-Proto': 'https',
+          Cookie: `session=abc123; sp_active_device=${encodeURIComponent(DEVICE_IP)}`,
+        },
+      });
+      const httpsCookies = [httpsClear.headers['set-cookie']].flat().filter(Boolean);
+      assert(httpsCookies.some(c => c.startsWith('sp_active_device=') && /;\s*Secure\b/i.test(c)), 'HTTPS clear-cookies must emit Secure variant');
     });
 
     // ── HTML Edge Cases ──────────────────────────────────────────────────────
@@ -931,6 +974,7 @@ async function main() {
       const jsRedir = await request(`${PROXY_BASE}/${DEVICE_IP}/page/js-redirect`);
       assertIncludes(jsRedir.body, `"/${DEVICE_IP}/"`, 'JS redirect target');
       assertNotIncludes(jsRedir.body, 'href = "/"', 'unrewritten JS href');
+      assertNotIncludes(jsRedir.body, 'location = "/"', 'unrewritten bare location');
     });
 
     // ── WebSocket Proxying ──────────────────────────────────────────────────

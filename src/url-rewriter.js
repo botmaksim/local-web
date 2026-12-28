@@ -6,10 +6,11 @@
  * URL, header and cookie rewriting utilities for the proxy.
  *
  * Proxied devices emit their own origin (e.g. http://192.168.100.10) in:
- *   - plain:        http://192.168.100.10/path
- *   - URL-encoded:  http%3A%2F%2F192.168.100.10%2Fpath
- *   - JSON-escaped: http:\/\/192.168.100.10\/path
- *   - Base64 JSON:  state=eyJoYXNzVXJsIjoiaHR0cDovLzE5Mi4xNjguMTAwLjEwIn0=
+ *   - plain:             http://192.168.100.10/path
+ *   - protocol-relative: //192.168.100.10/path
+ *   - URL-encoded:       http%3A%2F%2F192.168.100.10%2Fpath
+ *   - JSON-escaped:      http:\/\/192.168.100.10\/path
+ *   - Base64 JSON:       state=eyJoYXNzVXJsIjoiaHR0cDovLzE5Mi4xNjguMTAwLjEwIn0=
  *
  * Responses rewrite these to the external proxy base URL, while outgoing
  * requests perform the reverse transformation so upstream devices (such as
@@ -30,6 +31,19 @@ const escapeRegex = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const PLAIN_END_BOUNDARY   = '(?=[/?#"\'\\\\<>\\s,;\\)\\]}&]|$)';
 const ENCODED_END_BOUNDARY = '(?=%2[fF]|%3[fF]|%23|%26|[/?#"\'\\\\<>\\s,;\\)\\]}&]|$)';
+
+/**
+ * Build a RegExp matching a leading `/{ip}` path segment in both literal
+ * (`:port`) and URL-encoded (`%3Aport`) forms, bounded by `/`, `?`, `#`, or end.
+ * @param {string} ip
+ * @returns {RegExp}
+ */
+function ipPrefixRegex(ip) {
+    const raw = escapeRegex(ip);
+    const enc = escapeRegex(encodeURIComponent(ip));
+    const alt = raw === enc ? raw : `(?:${raw}|${enc})`;
+    return new RegExp(`^/${alt}(?=[/?#]|$)`, 'i');
+}
 
 /**
  * Extract the scheme (`http` or `https`) and host from an incoming request,
@@ -118,10 +132,11 @@ function rewriteBase64State(text, fromUrl, toUrl) {
 
 /**
  * Rewrite every occurrence of the device's own origin inside a response body
- * (text/html, JS, JSON) so that the browser sees the proxy URL instead.
+ * (text/html, text/css, JS, JSON) so that the browser sees the proxy URL instead.
  *
- * Handles plain, URL-encoded, JSON-escaped, Base64-embedded forms, inline JS
- * root redirects, meta refresh tags, and strips Cloudflare beacon scripts.
+ * Handles plain, protocol-relative, URL-encoded, JSON-escaped, Base64-embedded
+ * forms, inline JS root redirects, meta refresh tags, and strips Cloudflare
+ * beacon scripts.
  *
  * @param {string}                         text
  * @param {string}                         targetIp   e.g. "192.168.100.10"
@@ -133,14 +148,16 @@ function replaceAbsoluteUrls(text, targetIp, req) {
     const escapedTarget = escapeRegex(targetIp);
     const portOpt       = defaultPortOptional(targetIp);
 
-    const targetRe    = new RegExp(`https?://${escapedTarget}${portOpt}${PLAIN_END_BOUNDARY}`, 'g');
-    const jsonSlashed = new RegExp(`https?:\\\\/\\\\/${escapedTarget}${portOpt}${PLAIN_END_BOUNDARY}`, 'g');
-    const proxySlash  = proxyBase.replace(/\//g, '\\/');
+    const targetRe     = new RegExp(`https?://${escapedTarget}${portOpt}${PLAIN_END_BOUNDARY}`, 'g');
+    const protoRelRe   = new RegExp(`(^|["'(\\s=])//${escapedTarget}${portOpt}${PLAIN_END_BOUNDARY}`, 'g');
+    const jsonSlashed  = new RegExp(`https?:\\\\/\\\\/${escapedTarget}${portOpt}${PLAIN_END_BOUNDARY}`, 'g');
+    const proxySlash   = proxyBase.replace(/\//g, '\\/');
 
     let out = text;
 
-    // 1. Plain: http://192.168.x.x → proxyBase
+    // 1. Plain & protocol-relative: http://192.168.x.x or //192.168.x.x → proxyBase
     out = out.replace(targetRe, proxyBase);
+    out = out.replace(protoRelRe, `$1${proxyBase}`);
 
     // 2. URL-encoded: http%3A%2F%2F192.168.x.x → encodeURIComponent(proxyBase)
     const encodedTarget   = escapeRegex(encodeURIComponent(targetIp));
@@ -158,10 +175,10 @@ function replaceAbsoluteUrls(text, targetIp, req) {
     out = rewriteBase64State(out, targetIp, proxyBase);
 
     if (!req.isHostTarget) {
-        // 5. Inline JS root redirects: location.href = "/" → location.href = "/{ip}/"
+        // 5. Inline JS root redirects: location = "/", window.location.href = "/", location.replace('/')
         out = out.replace(
-            /(location\.href|location\.pathname|location\.replace|location\.assign|window\.location|document\.location\.href|document\.location|top\.location\.href|top\.location|parent\.location|window\.top\.location)\s*(=|\()\s*(['"])\/(["'])/g,
-            `$1$2$3/${targetIp}/$4`
+            /(?<![.\w$])((?:(?:window|document|top|parent|self)\.)*location(?:\.(?:href|pathname|replace|assign))?)(\s*(?:=|\()\s*)(['"])\/\3/g,
+            `$1$2$3/${targetIp}/$3`
         );
         // 6. Meta refresh to root: <meta http-equiv="refresh" content="0; url=/">
         out = out.replace(
@@ -192,10 +209,11 @@ function replaceAbsoluteUrls(text, targetIp, req) {
  */
 function rewriteRequestPath(urlPath, proxyBase, targetBase, proxyOrigin = '') {
     let out = urlPath;
+    const distinctOrigin = proxyOrigin && proxyOrigin !== proxyBase;
 
     // Plain
     out = out.replace(new RegExp(`${escapeRegex(proxyBase)}${PLAIN_END_BOUNDARY}`, 'g'), targetBase);
-    if (proxyOrigin) {
+    if (distinctOrigin) {
         out = out.replace(
             new RegExp(`${escapeRegex(proxyOrigin)}${PLAIN_END_BOUNDARY}`, 'g'),
             targetBase
@@ -207,7 +225,7 @@ function rewriteRequestPath(urlPath, proxyBase, targetBase, proxyOrigin = '') {
         new RegExp(`${escapeRegex(encodeURIComponent(proxyBase))}${ENCODED_END_BOUNDARY}`, 'gi'),
         encodeURIComponent(targetBase)
     );
-    if (proxyOrigin) {
+    if (distinctOrigin) {
         out = out.replace(
             new RegExp(`${escapeRegex(encodeURIComponent(proxyOrigin))}${ENCODED_END_BOUNDARY}`, 'gi'),
             encodeURIComponent(targetBase)
@@ -216,7 +234,7 @@ function rewriteRequestPath(urlPath, proxyBase, targetBase, proxyOrigin = '') {
 
     // Base64 state
     out = rewriteBase64State(out, proxyBase, targetBase);
-    if (proxyOrigin) out = rewriteBase64State(out, proxyOrigin, targetBase);
+    if (distinctOrigin) out = rewriteBase64State(out, proxyOrigin, targetBase);
 
     return out;
 }
@@ -268,14 +286,14 @@ function rewriteLocationHeader(loc, targetIp, targetProto, proxyBase, isHostTarg
 
     const escapedTarget = escapeRegex(targetIp);
     const portOpt       = defaultPortOptional(targetIp);
-    const absRe         = new RegExp(`^https?://${escapedTarget}${portOpt}(?=[/?#]|$)`);
+    const absRe         = new RegExp(`^(?:https?:)?//${escapedTarget}${portOpt}(?=[/?#]|$)`);
 
-    // Absolute self-URL → proxyBase
+    // Absolute or protocol-relative self-URL → proxyBase
     value = value.replace(absRe, proxyBase);
 
-    // Relative URL without device prefix → prepend /{targetIp} ONLY if not hostTarget
-    const hasIpSeg = new RegExp(`^/${escapedTarget}(?=[/?#]|$)`).test(value);
-    if (!isHostTarget && value.startsWith('/') && !hasIpSeg) {
+    // Root-relative URL (single leading slash, NOT protocol-relative `//host`) → prepend /{targetIp}
+    const hasIpSeg = ipPrefixRegex(targetIp).test(value);
+    if (!isHostTarget && value.startsWith('/') && !value.startsWith('//') && !hasIpSeg) {
         value = `/${targetIp}${value}`;
     }
 
@@ -366,6 +384,7 @@ function stripInternalCookies(cookieHeader) {
 
 module.exports = {
     escapeRegex,
+    ipPrefixRegex,
     proxyOriginUrl,
     proxyBaseUrl,
     rewriteBase64State,

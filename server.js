@@ -69,6 +69,16 @@ function createApp() {
         }
     });
 
+    // Global error handler — prevents Express default HTML stack-trace leaks
+    // and silently absorbs post-response HPM errors already handled in on.error.
+    app.use((err, _req, res, _next) => {
+        if (res.headersSent) return;
+        const statusCode = err?.statusCode || 500;
+        res.status(statusCode).json({
+            error: statusCode === 403 ? 'Forbidden' : statusCode === 404 ? 'Not Found' : 'Internal Server Error',
+        });
+    });
+
     return app;
 }
 
