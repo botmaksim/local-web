@@ -3,6 +3,15 @@ import './index.css';
 
 // In dev mode Vite proxies /__smartproxy_api → localhost:9091 (see vite.config.js)
 const API_URL = '/__smartproxy_api/devices';
+const INITIAL_DRAG_STATE = {
+  isDragging: false,
+  pointerId: null,
+  startX: 0,
+  startY: 0,
+  cardId: null,
+  dragIndex: null,
+  slotRects: [],
+};
 
 function App() {
   const [devices, setDevices] = useState([]);
@@ -11,6 +20,7 @@ function App() {
   const [toast, setToast] = useState(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [initialLoad, setInitialLoad] = useState(true);
+  const [teamLogoutUrl, setTeamLogoutUrl] = useState(null);
 
   // Add-form state
   const [name, setName] = useState('');
@@ -23,6 +33,25 @@ function App() {
   const [editName, setEditName] = useState('');
   const [editIp, setEditIp] = useState('');
   const [editProtocol, setEditProtocol] = useState('http');
+
+  // Drag & Drop state
+  const [draggedId, setDraggedId] = useState(null);
+  const [hoverIndex, setHoverIndex] = useState(null);
+  const [dragTranslate, setDragTranslate] = useState({ x: 0, y: 0 });
+  const [isDropping, setIsDropping] = useState(false);
+  const [isSettling, setIsSettling] = useState(false);
+
+  const cardRefs = useRef(new Map());
+  const dragRef = useRef({ ...INITIAL_DRAG_STATE });
+  const hoverIndexRef = useRef(null);
+  hoverIndexRef.current = hoverIndex;
+  const devicesRef = useRef(devices);
+  devicesRef.current = devices;
+
+  const toastTimerRef = useRef(null);
+  const dropTimerRef = useRef(null);
+  const settleTimerRef = useRef(null);
+  const dragCleanupRef = useRef(null);
 
   // ─── Fetch ───────────────────────────────────────────────────────────────
   const fetchDevices = useCallback(async () => {
@@ -38,12 +67,10 @@ function App() {
     }
   }, []);
 
-  const [teamLogoutUrl, setTeamLogoutUrl] = useState(null);
-
   useEffect(() => {
     fetchDevices();
     fetch('/__smartproxy_api/auth')
-      .then(res => res.json())
+      .then(res => (res.ok ? res.json() : null))
       .then(data => {
         if (data && data.teamLogoutUrl) {
           setTeamLogoutUrl(data.teamLogoutUrl);
@@ -58,6 +85,24 @@ function App() {
       return () => clearTimeout(t);
     }
   }, [loading]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (dropTimerRef.current) clearTimeout(dropTimerRef.current);
+      if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
+      if (dragCleanupRef.current) dragCleanupRef.current();
+    };
+  }, []);
+
+  const showToast = useCallback((message) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast(message);
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3000);
+  }, []);
 
   // ─── Add ─────────────────────────────────────────────────────────────────
   const handleAdd = async (e) => {
@@ -74,7 +119,9 @@ function App() {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error || `Server error ${res.status}`);
       }
-      setName(''); setIp(''); setProtocol('http');
+      setName('');
+      setIp('');
+      setProtocol('http');
       await fetchDevices();
     } catch (err) {
       setError(err.message);
@@ -93,11 +140,6 @@ function App() {
     } catch (err) {
       setError(err.message);
     }
-  };
-
-  const showToast = (message) => {
-    setToast(message);
-    setTimeout(() => setToast(null), 3000);
   };
 
   const handleClearCookies = async (dev) => {
@@ -120,14 +162,15 @@ function App() {
     }
   };
 
-
   const handleLogout = async () => {
     setLoggingOut(true);
-    
-    // Open popup synchronously to bypass blockers. We will set its URL later.
+
+    // Open popup synchronously inside the click gesture to bypass popup blockers
     const popup = window.open('about:blank', 'logoutPopup', 'width=400,height=400');
     if (popup) {
-      popup.document.write('<h3 style="font-family:sans-serif; text-align:center; margin-top:50px;">Logging out from Cloudflare Access...</h3>');
+      try {
+        popup.document.write('<h3 style="font-family:sans-serif; text-align:center; margin-top:50px;">Logging out from Cloudflare Access...</h3>');
+      } catch { /* ignore cross-origin/opener restrictions */ }
     }
 
     let logoutData = null;
@@ -158,25 +201,29 @@ function App() {
 
     try {
       await fetch('/cdn-cgi/access/logout', { method: 'GET', credentials: 'include' }).catch(() => {});
-    } catch (_) {}
+    } catch { /* ignore */ }
 
     const resolvedTeamLogout = logoutData?.teamLogoutUrl || teamLogoutUrl;
     const finalTarget = '/';
 
     if (resolvedTeamLogout) {
       if (popup) {
-        popup.location.href = resolvedTeamLogout;
-        // Wait for the popup to clear the team cookies, then close it and reload main window
+        try {
+          popup.location.href = resolvedTeamLogout;
+        } catch { /* ignore */ }
         setTimeout(() => {
-          popup.close();
+          try {
+            if (!popup.closed) popup.close();
+          } catch { /* ignore */ }
           window.location.href = finalTarget;
         }, 1500);
       } else {
-        // Fallback if popup was blocked
         window.location.href = `${resolvedTeamLogout}?returnTo=${encodeURIComponent(window.location.origin + finalTarget)}`;
       }
     } else {
-      if (popup) popup.close();
+      if (popup) {
+        try { popup.close(); } catch { /* ignore */ }
+      }
       window.location.href = `/cdn-cgi/access/logout?returnTo=${encodeURIComponent(window.location.origin + finalTarget)}`;
     }
   };
@@ -211,35 +258,18 @@ function App() {
   };
 
   // ─── Drag & Drop (Pointer & Touch Friendly) ──────────────────────────────
-  const [draggedId, setDraggedId] = useState(null);
-  const [hoverIndex, setHoverIndex] = useState(null);
-  const [dragTranslate, setDragTranslate] = useState({ x: 0, y: 0 });
-  const [isDropping, setIsDropping] = useState(false);
-  const [isSettling, setIsSettling] = useState(false);
-
-  const cardRefs = useRef(new Map());
-  const dragRef = useRef({
-    isDragging: false,
-    pointerId: null,
-    startX: 0,
-    startY: 0,
-    cardId: null,
-    dragIndex: null,
-    slotRects: [],
-  });
-
-  const hoverIndexRef = useRef(null);
-  hoverIndexRef.current = hoverIndex;
-
-  const devicesRef = useRef(devices);
-  devicesRef.current = devices;
+  const resetDragState = useCallback(() => {
+    dragRef.current = { ...INITIAL_DRAG_STATE };
+    setDraggedId(null);
+    setHoverIndex(null);
+    setDragTranslate({ x: 0, y: 0 });
+  }, []);
 
   const handlePointerDown = (e, id, index) => {
-    // Only primary mouse button or touch
+    if (isDropping) return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     if (e.target.closest('button, a, input, select')) return;
 
-    // Snapshot bounding rectangles for all card slots in the grid
     const rects = devicesRef.current.map(d => {
       const el = cardRefs.current.get(d.id);
       if (!el) return { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
@@ -271,7 +301,6 @@ function App() {
       const deltaX = moveEvent.clientX - dragRef.current.startX;
       const deltaY = moveEvent.clientY - dragRef.current.startY;
 
-      // Require threshold to distinguish intent from tap
       if (!dragRef.current.isDragging) {
         if (Math.hypot(deltaX, deltaY) < 6) return;
         dragRef.current.isDragging = true;
@@ -310,17 +339,22 @@ function App() {
       setHoverIndex(closestIdx);
     };
 
-    const handlePointerUp = (upEvent) => {
-      if (upEvent.pointerId !== dragRef.current.pointerId) return;
-
+    const cleanupListeners = () => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
+      dragCleanupRef.current = null;
+    };
+
+    const handlePointerUp = (upEvent) => {
+      if (upEvent.pointerId !== dragRef.current.pointerId) return;
+
+      cleanupListeners();
 
       const wasDragging = dragRef.current.isDragging;
       const fromIdx = dragRef.current.dragIndex;
       const toIdx = hoverIndexRef.current;
-      
+
       dragRef.current.pointerId = null;
 
       if (wasDragging && fromIdx !== null) {
@@ -328,14 +362,16 @@ function App() {
         const finalIdx = toIdx !== null ? toIdx : fromIdx;
         const fromRect = dragRef.current.slotRects[fromIdx];
         const toRect = dragRef.current.slotRects[finalIdx];
-        
+
         if (fromRect && toRect) {
-          const targetX = toRect.left - fromRect.left;
-          const targetY = toRect.top - fromRect.top;
-          setDragTranslate({ x: targetX, y: targetY });
+          setDragTranslate({
+            x: toRect.left - fromRect.left,
+            y: toRect.top - fromRect.top,
+          });
         }
-        
-        setTimeout(() => {
+
+        dropTimerRef.current = setTimeout(() => {
+          dropTimerRef.current = null;
           if (toIdx !== null && fromIdx !== toIdx) {
             const currentList = [...devicesRef.current];
             const [movedItem] = currentList.splice(fromIdx, 1);
@@ -352,38 +388,20 @@ function App() {
             });
           }
 
-          dragRef.current = {
-            isDragging: false,
-            pointerId: null,
-            startX: 0,
-            startY: 0,
-            cardId: null,
-            dragIndex: null,
-            slotRects: [],
-          };
-          setDraggedId(null);
-          setHoverIndex(null);
-          setDragTranslate({ x: 0, y: 0 });
+          resetDragState();
           setIsDropping(false);
           setIsSettling(true);
-          setTimeout(() => setIsSettling(false), 50);
+          settleTimerRef.current = setTimeout(() => {
+            settleTimerRef.current = null;
+            setIsSettling(false);
+          }, 50);
         }, 250);
       } else {
-        dragRef.current = {
-          isDragging: false,
-          pointerId: null,
-          startX: 0,
-          startY: 0,
-          cardId: null,
-          dragIndex: null,
-          slotRects: [],
-        };
-        setDraggedId(null);
-        setHoverIndex(null);
-        setDragTranslate({ x: 0, y: 0 });
+        resetDragState();
       }
     };
 
+    dragCleanupRef.current = cleanupListeners;
     window.addEventListener('pointermove', handlePointerMove, { passive: false });
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerUp);
@@ -415,9 +433,9 @@ function App() {
 
       <header>
         <h1>Smart Proxy</h1>
-        <button 
-          type="button" 
-          onClick={handleClearLocalStorage} 
+        <button
+          type="button"
+          onClick={handleClearLocalStorage}
           className="btn-clear-storage"
           title="Очистить локальное хранилище браузера"
         >
@@ -428,15 +446,17 @@ function App() {
       {error && (
         <div className="error-banner" role="alert">
           ⚠️ {error}
-          <button className="error-close" onClick={() => setError(null)} aria-label="Закрыть">✕</button>
+          <button type="button" className="error-close" onClick={() => setError(null)} aria-label="Закрыть">✕</button>
         </div>
       )}
 
-      {toast && (
-        <div className="toast-notification" role="alert">
-          {toast}
-        </div>
-      )}
+      <div role="region" aria-label="Уведомления" aria-live="polite">
+        {toast && (
+          <div className="toast-notification" role="status">
+            {toast}
+          </div>
+        )}
+      </div>
 
       {/* ── Add form ── */}
       <form className="add-form" onSubmit={handleAdd} noValidate>
@@ -444,6 +464,7 @@ function App() {
           id="input-name"
           type="text"
           placeholder="Имя устройства (напр. Роутер)"
+          aria-label="Имя устройства"
           value={name}
           onChange={e => setName(e.target.value)}
           required
@@ -465,10 +486,14 @@ function App() {
             id="input-ip"
             type="text"
             placeholder="192.168.1.1 или 192.168.1.1:8080"
+            aria-label="IPv4 адрес устройства"
             value={ip}
             onChange={e => setIp(e.target.value)}
             pattern="^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[0-9]{1,5})?$"
             title="IPv4 адрес, порт опционален"
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
             required
             disabled={adding}
           />
@@ -533,10 +558,13 @@ function App() {
 
             if (editingId === dev.id) {
               return (
-                <div 
-                  key={dev.id} 
+                <form
+                  key={dev.id}
                   ref={el => { if (el) cardRefs.current.set(dev.id, el); else cardRefs.current.delete(dev.id); }}
                   className={`card edit-mode ${initialLoad ? 'animate-in' : ''}`}
+                  onSubmit={(e) => { e.preventDefault(); saveEdit(dev.id); }}
+                  onKeyDown={(e) => { if (e.key === 'Escape') cancelEdit(); }}
+                  noValidate
                 >
                   <input
                     type="text"
@@ -544,6 +572,7 @@ function App() {
                     onChange={e => setEditName(e.target.value)}
                     className="edit-input"
                     placeholder="Имя устройства"
+                    aria-label="Имя устройства"
                   />
                   <div className="ip-row">
                     <select
@@ -562,25 +591,29 @@ function App() {
                       pattern="^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[0-9]{1,5})?$"
                       className="edit-input"
                       placeholder="192.168.1.1:8080"
+                      aria-label="IP адрес"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                     />
                   </div>
                   <div className="card-actions">
-                    <button onClick={() => saveEdit(dev.id)} className="btn-open">Сохранить</button>
-                    <button onClick={cancelEdit} className="btn-del">Отмена</button>
+                    <button type="submit" className="btn-open">Сохранить</button>
+                    <button type="button" onClick={cancelEdit} className="btn-del">Отмена</button>
                   </div>
-                </div>
+                </form>
               );
             }
 
             return (
-              <div 
+              <div
                 id={`card-${dev.id}`}
-                key={dev.id} 
+                key={dev.id}
                 ref={el => { if (el) cardRefs.current.set(dev.id, el); else cardRefs.current.delete(dev.id); }}
                 className={`card ${isBeingDragged && !isDropping ? 'dragging' : ''} ${isDropping && isBeingDragged ? 'dropping' : ''} ${initialLoad ? 'animate-in' : ''}`}
                 style={cardStyle}
               >
-                <div 
+                <div
                   className="card-header drag-handle"
                   onPointerDown={(e) => handlePointerDown(e, dev.id, index)}
                   title="Потяните для изменения порядка"
@@ -598,9 +631,9 @@ function App() {
                   <a href={targetUrl} target="_blank" rel="noopener noreferrer" className="btn-open">
                     Открыть
                   </a>
-                  <button onClick={() => startEdit(dev)} className="btn-edit">Изменить</button>
-                  <button onClick={() => handleDelete(dev.id, dev.name)} className="btn-del">Удалить</button>
-                  <button onClick={() => handleClearCookies(dev)} className="btn-clear" title="Очистить куки этого устройства">Сброс куки</button>
+                  <button type="button" onClick={() => startEdit(dev)} className="btn-edit">Изменить</button>
+                  <button type="button" onClick={() => handleDelete(dev.id, dev.name)} className="btn-del">Удалить</button>
+                  <button type="button" onClick={() => handleClearCookies(dev)} className="btn-clear" title="Очистить куки этого устройства">Сброс куки</button>
                 </div>
               </div>
             );

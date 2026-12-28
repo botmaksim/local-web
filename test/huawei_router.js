@@ -84,6 +84,13 @@ window.location = "/";
         return;
     }
 
+    // ── POST /asp/GetRandCount.asp ───────────────────────────────────────────
+    if (req.method === 'POST' && url === '/asp/GetRandCount.asp') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ rand: '123456', hasSession }));
+        return;
+    }
+
     // ── Default 404 ───────────────────────────────────────────────────────────
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end(`404 Not Found: ${req.method} ${req.url}`);

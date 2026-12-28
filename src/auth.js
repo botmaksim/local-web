@@ -3,16 +3,18 @@
 /**
  * src/auth.js
  *
- * Utilities for authentication and Cloudflare Access session management.
+ * Utilities for authentication, redirect sanitization, and Cloudflare Access
+ * session management.
  */
+
+const { isValidIp } = require('./devices');
 
 function parseJwtPayload(token) {
     if (!token || typeof token !== 'string') return null;
     const parts = token.split('.');
     if (parts.length < 2) return null;
     try {
-        const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-        const json = Buffer.from(base64, 'base64').toString('utf8');
+        const json = Buffer.from(parts[1], 'base64url').toString('utf8');
         return JSON.parse(json);
     } catch {
         return null;
@@ -79,7 +81,7 @@ function clearAuthCookies(req, res) {
 
     const host = req.hostname;
     const domains = [undefined];
-    if (host && host !== 'localhost' && host !== '127.0.0.1') {
+    if (host && host !== 'localhost' && !isValidIp(host) && !host.includes(':')) {
         domains.push(host);
         domains.push('.' + host);
         const parts = host.split('.');
@@ -103,8 +105,40 @@ function clearAuthCookies(req, res) {
     });
 }
 
+/**
+ * Validate `returnTo` query parameter on logout redirects to prevent Open Redirects.
+ * Allows relative paths starting with a single `/` or same-origin HTTP(S) URLs.
+ *
+ * @param {unknown} returnTo
+ * @param {string} [requestHost]
+ * @returns {string}
+ */
+function sanitizeReturnTo(returnTo, requestHost) {
+    if (typeof returnTo !== 'string') return '/';
+    const trimmed = returnTo.trim();
+    if (!trimmed || /[\r\n\0]/.test(trimmed)) return '/';
+
+    if (trimmed.startsWith('/')) {
+        if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) return '/';
+        return trimmed;
+    }
+
+    if (requestHost) {
+        try {
+            const parsed = new URL(trimmed);
+            if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+                parsed.host.toLowerCase() === requestHost.toLowerCase()) {
+                return parsed.pathname + parsed.search + parsed.hash;
+            }
+        } catch { /* fall through */ }
+    }
+
+    return '/';
+}
+
 module.exports = {
     parseJwtPayload,
     getAuthDetails,
     clearAuthCookies,
+    sanitizeReturnTo,
 };

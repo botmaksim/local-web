@@ -6,15 +6,16 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "ALLOW_LOOPBACK=true node test/run_tests.js",
-    "test:spawn": "ALLOW_LOOPBACK=true node test/run_tests.js --spawn"
+    "test": "ALLOW_LOOPBACK=true node test/unit_tests.js && ALLOW_LOOPBACK=true node test/run_tests.js --spawn",
+    "test:unit": "ALLOW_LOOPBACK=true node test/unit_tests.js",
+    "test:spawn": "ALLOW_LOOPBACK=true node test/run_tests.js --spawn",
+    "test:manual": "ALLOW_LOOPBACK=true node test/run_tests.js"
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "cookie-parser": "^1.4.7",
-    "cors": "^2.8.6",
     "express": "^5.2.1",
     "http-proxy-middleware": "^4.2.0"
   }

@@ -3,27 +3,35 @@
 /**
  * src/router.js
  *
- * Express Router for the /__smartproxy_api/ management REST API.
+ * Express Routers for the /__smartproxy_api/ management REST API.
  * This API is intentionally NOT exposed with CORS — it must remain same-origin.
  *
  * Endpoints:
- *   GET    /__smartproxy_api/devices          – list all devices
- *   POST   /__smartproxy_api/devices          – add a device
- *   PUT    /__smartproxy_api/devices/:id      – update a device (partial)
- *   DELETE /__smartproxy_api/devices/:id      – remove a device
+ *   GET    /__smartproxy_api/devices                  – list all devices
+ *   POST   /__smartproxy_api/devices                  – add a device
+ *   POST   /__smartproxy_api/devices/reorder          – reorder devices by ID list
+ *   PUT    /__smartproxy_api/devices/:id              – update a device (partial)
+ *   DELETE /__smartproxy_api/devices/:id              – remove a device
+ *   POST   /__smartproxy_api/devices/:id/clear-cookies – clear cookies for a device
+ *   GET    /__smartproxy_api/auth                     – inspect Cloudflare auth details
+ *   POST   /__smartproxy_api/logout                   – clear auth & session cookies
  */
 
+const crypto = require('crypto');
 const express = require('express');
-const { getDevices, saveDevices, isValidIp, isBlockedIp } = require('./devices');
+const { getDevices, saveDevices, isValidIp, isValidHostname, isBlockedIp } = require('./devices');
+const { getTrackedCookies } = require('./cookie-tracker');
 const { clearAuthCookies, getAuthDetails } = require('./auth');
-
-const router = express.Router();
 
 // ---------------------------------------------------------------------------
 // Validation helpers
 // ---------------------------------------------------------------------------
 
-function validateDeviceFields({ name, ip, protocol }, isUpdate = false) {
+function isPlainObject(val) {
+    return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function validateDeviceFields({ name, ip, protocol, host }, isUpdate = false) {
     if (!isUpdate || name !== undefined) {
         if (!name || typeof name !== 'string' || name.trim().length === 0)
             return 'Invalid name';
@@ -36,39 +44,58 @@ function validateDeviceFields({ name, ip, protocol }, isUpdate = false) {
         if (!['http', 'https'].includes(protocol))
             return 'Protocol must be http or https';
     }
+    if (host !== undefined && host !== null && host !== '') {
+        if (typeof host !== 'string' || !isValidHostname(host.trim()))
+            return 'Invalid host';
+    }
     return null;
 }
 
 // ---------------------------------------------------------------------------
-// Routes
+// Devices router
 // ---------------------------------------------------------------------------
 
-router.get('/', (_req, res) => res.json(getDevices()));
+const devicesRouter = express.Router();
 
-router.post('/', (req, res) => {
-    const { name, ip, protocol = 'http' } = req.body;
+devicesRouter.get('/', (_req, res) => res.json(getDevices()));
 
-    const err = validateDeviceFields({ name, ip, protocol });
+devicesRouter.post('/', (req, res) => {
+    if (!isPlainObject(req.body)) {
+        return res.status(400).json({ error: 'Invalid request body' });
+    }
+    const { name, ip, protocol = 'http', host } = req.body;
+
+    const err = validateDeviceFields({ name, ip, protocol, host });
     if (err) return res.status(400).json({ error: err });
 
-    const devices   = getDevices();
-    const newDevice = { id: Date.now().toString(), name: name.trim(), ip, protocol };
-    devices.push(newDevice);
-    try { saveDevices(devices); } catch { return res.status(500).json({ error: 'Failed to save device' }); }
+    const devices = getDevices();
+    const newDevice = {
+        id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        name: name.trim(),
+        ip,
+        protocol,
+        ...(typeof host === 'string' && host.trim() ? { host: host.trim().toLowerCase() } : {}),
+    };
+    const nextDevices = [...devices, newDevice];
+    try {
+        saveDevices(nextDevices);
+    } catch {
+        return res.status(500).json({ error: 'Failed to save device' });
+    }
 
     res.status(201).json(newDevice);
 });
 
-router.post('/reorder', (req, res) => {
+devicesRouter.post('/reorder', (req, res) => {
     const ids = req.body;
     if (!Array.isArray(ids)) return res.status(400).json({ error: 'Expected array of IDs' });
 
     const devices = getDevices();
     const devicesById = Object.fromEntries(devices.map(d => [d.id, d]));
-    
+
     const newDevices = [];
     for (const id of ids) {
-        if (devicesById[id]) {
+        if (typeof id === 'string' && devicesById[id]) {
             newDevices.push(devicesById[id]);
             delete devicesById[id];
         }
@@ -77,45 +104,68 @@ router.post('/reorder', (req, res) => {
     for (const d of Object.values(devicesById)) {
         newDevices.push(d);
     }
-    
-    try { saveDevices(newDevices); } catch { return res.status(500).json({ error: 'Failed to save order' }); }
+
+    try {
+        saveDevices(newDevices);
+    } catch {
+        return res.status(500).json({ error: 'Failed to save order' });
+    }
     res.json({ success: true });
 });
 
-router.put('/:id', (req, res) => {
-    const { name, ip, protocol } = req.body;
+devicesRouter.put('/:id', (req, res) => {
+    if (!isPlainObject(req.body)) {
+        return res.status(400).json({ error: 'Invalid request body' });
+    }
+    const { name, ip, protocol, host } = req.body;
 
-    const err = validateDeviceFields({ name, ip, protocol }, true);
+    const err = validateDeviceFields({ name, ip, protocol, host }, true);
     if (err) return res.status(400).json({ error: err });
 
     const devices = getDevices();
-    const idx     = devices.findIndex(d => d.id === req.params.id);
+    const idx = devices.findIndex(d => d.id === req.params.id);
     if (idx === -1) return res.status(404).json({ error: 'Device not found' });
 
-    devices[idx] = {
+    const updated = {
         ...devices[idx],
         ...(name     !== undefined && { name: name.trim() }),
         ...(ip       !== undefined && { ip }),
         ...(protocol !== undefined && { protocol }),
     };
-    try { saveDevices(devices); } catch { return res.status(500).json({ error: 'Failed to save device' }); }
 
-    res.json(devices[idx]);
+    if (host === null || host === '') {
+        delete updated.host;
+    } else if (typeof host === 'string' && host.trim()) {
+        updated.host = host.trim().toLowerCase();
+    }
+
+    const nextDevices = [...devices];
+    nextDevices[idx] = updated;
+    try {
+        saveDevices(nextDevices);
+    } catch {
+        return res.status(500).json({ error: 'Failed to save device' });
+    }
+
+    res.json(updated);
 });
 
-router.delete('/:id', (req, res) => {
-    const devices = getDevices().filter(d => d.id !== req.params.id);
-    try { saveDevices(devices); } catch { return res.status(500).json({ error: 'Failed to save' }); }
+devicesRouter.delete('/:id', (req, res) => {
+    const devices = getDevices();
+    const nextDevices = devices.filter(d => d.id !== req.params.id);
+    try {
+        saveDevices(nextDevices);
+    } catch {
+        return res.status(500).json({ error: 'Failed to save' });
+    }
     res.json({ success: true });
 });
 
-router.post('/:id/clear-cookies', (req, res) => {
+devicesRouter.post('/:id/clear-cookies', (req, res) => {
     const devices = getDevices();
     const device = devices.find(d => d.id === req.params.id);
     if (!device) return res.status(404).json({ error: 'Device not found' });
-    
-    const { getTrackedCookies } = require('./cookie-tracker');
-    
+
     const otherTracked = new Set();
     devices.forEach(d => {
         if (d.id !== device.id) {
@@ -132,16 +182,13 @@ router.post('/:id/clear-cookies', (req, res) => {
         clearedCount++;
     });
 
-    // Also aggressively clear any unknown cookies sent by the browser
-    // (e.g. cookies set via JS document.cookie which bypass our tracker)
+    // Also clear any unknown cookies sent by the browser (e.g. set via document.cookie)
     if (req.cookies) {
         Object.keys(req.cookies).forEach(k => {
-            // Don't clear cookies explicitly owned by other devices, and skip active device
             if (!otherTracked.has(k) && k !== 'sp_active_device' && !thisTracked.includes(k)) {
-                // Protect Cloudflare cookies (Cloudflare Access / Zero Trust)
                 const kLower = k.toLowerCase();
                 if (kLower.startsWith('cf_') || kLower.startsWith('__cf')) {
-                    return; // skip
+                    return; // Protect Cloudflare Access / Zero Trust cookies
                 }
                 res.clearCookie(k, { path: '/' });
                 clearedCount++;
@@ -151,18 +198,31 @@ router.post('/:id/clear-cookies', (req, res) => {
 
     res.clearCookie('sp_active_device', { path: '/' });
     clearedCount++;
-    
+
     res.json({ success: true, cleared: clearedCount });
 });
 
-router.get('/auth', (req, res) => {
+// ---------------------------------------------------------------------------
+// Unified /__smartproxy_api router
+// ---------------------------------------------------------------------------
+
+const apiRouter = express.Router();
+apiRouter.use(express.json());
+apiRouter.use('/devices', devicesRouter);
+
+apiRouter.get('/auth', (req, res) => {
     res.json(getAuthDetails(req));
 });
 
-router.post('/logout', (req, res) => {
+apiRouter.post('/logout', (req, res) => {
     const authDetails = getAuthDetails(req);
     clearAuthCookies(req, res);
     res.json({ success: true, ...authDetails });
 });
 
-module.exports = router;
+apiRouter.use((_req, res) => {
+    res.status(404).json({ error: 'Not Found' });
+});
+
+module.exports = apiRouter;
+module.exports.devicesRouter = devicesRouter;

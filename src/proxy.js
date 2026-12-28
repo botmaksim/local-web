@@ -6,46 +6,57 @@
  * Reverse-proxy middleware built on http-proxy-middleware (HPM).
  *
  * Request flow:
- *   1.  proxyRouter (Express middleware) is called first.
- *       - If the URL starts with /{registeredIp}, it passes to `proxy` directly.
- *       - If a cookie/referer tells us the device, we prepend the IP and pass to `proxy`.
- *       - Otherwise, we call next() so Express can serve the SPA frontend.
- *
- *   2.  HPM proxy's `router` reads `req.spTarget` (set by proxyRouter) or
- *       resolves target from URL / Referer / Cookie for WebSocket upgrades.
- *
- *   3.  pathRewrite strips the leading /{ip} from the URL before forwarding.
- *
- *   4.  proxyReq rewrites outgoing headers and body URLs.
- *
- *   5.  proxyRes rewrites Location, Set-Cookie and response bodies (HTML/JS/JSON).
+ *   1.  proxyRouter (Express middleware) runs first.
+ *       - Explicit /{registeredIp}/… URLs route straight to that device (403 if unregistered).
+ *       - Otherwise Host / Referer / `sp_active_device` / single-device heuristic resolves target.
+ *       - Dashboard root `/` and static assets in frontend/dist are bypassed to Express SPA.
+ *   2.  HPM `router` reads `req.spTarget` or resolves target for WebSocket upgrades,
+ *       throwing 403/404 errors instead of connecting to an unintended fallback port.
+ *   3.  `pathRewrite` strips leading /{ip} and restores proxy URLs inside query strings.
+ *   4.  `proxyReq` / `proxyReqWs` isolate cookies on device switches and rewrite headers.
+ *   5.  `proxyRes` rewrites Location, Set-Cookie, and uncompressed HTML/JS/JSON bodies.
  */
 
 const express = require('express');
 const path    = require('path');
 const fs      = require('fs');
-const { PassThrough }          = require('node:stream');
+const { PassThrough }           = require('node:stream');
 const { createProxyMiddleware } = require('http-proxy-middleware');
-const { getDevices, extractTargetFromUrl, isValidIp, matchDeviceByHost } = require('./devices');
+const {
+    getDevices,
+    extractTargetFromUrl,
+    isValidIp,
+    matchDeviceByHost,
+    resolveDeviceByIpSegment,
+} = require('./devices');
+const { trackCookies } = require('./cookie-tracker');
 const {
     escapeRegex,
+    proxyOriginUrl,
     proxyBaseUrl,
     replaceAbsoluteUrls,
     rewriteRequestPath,
     rewriteRequestBody,
     rewriteLocationHeader,
     rewriteCookies,
-    rewriteHtml,
+    stripInternalCookies,
 } = require('./url-rewriter');
 
 const log = (level, msg) =>
     console.log(`[${new Date().toISOString()}] [${level}] ${msg}`);
 
+const FRONTEND_DIST = path.join(__dirname, '..', 'frontend', 'dist');
+
+const DEVICE_FILE_EXT_RE = /\.(asp|cgi|php|htm|xml|json)$/i;
+const DEVICE_PREFIX_RE   = /^\/(html|cgi-bin|webserver|api)\//i;
+const MAX_REWRITE_BYTES  = 20 * 1024 * 1024; // 20 MB cap for in-memory text rewriting
+const MAX_MULTIPART_REWRITE_BYTES = 256 * 1024;
+
 // ---------------------------------------------------------------------------
-// Headers that must be stripped before forwarding to upstream devices.
-// Home Assistant and most IoT devices reject X-Forwarded-* unless the source
-// IP is in their trusted_proxies list. accept-encoding is stripped so that
-// upstream never compresses responses we need to rewrite as text.
+// Headers stripped before forwarding to upstream devices.
+// Home Assistant and many IoT devices reject X-Forwarded-* unless the proxy IP
+// is in trusted_proxies; accept-encoding is stripped so text responses arrive
+// uncompressed for URL rewriting.
 // ---------------------------------------------------------------------------
 const STRIP_HEADERS = [
     'accept-encoding',
@@ -59,21 +70,90 @@ const STRIP_HEADERS = [
 ];
 
 // ---------------------------------------------------------------------------
-// Device target resolution helper
+// Shared routing / header helpers
 // ---------------------------------------------------------------------------
 
+function isDeviceLikePath(reqPath) {
+    if (!reqPath) return false;
+    const pathOnly = reqPath.split(/[?#]/)[0];
+    return DEVICE_FILE_EXT_RE.test(pathOnly) || DEVICE_PREFIX_RE.test(pathOnly);
+}
+
+function hasIpPrefix(urlPath, ip) {
+    if (!urlPath || !ip) return false;
+    return new RegExp(`^/${escapeRegex(ip)}(?=[/?#]|$)`).test(urlPath);
+}
+
+function isDashboardStaticFile(reqPath) {
+    if (!reqPath || reqPath === '/') return false;
+    const cleanRel = reqPath.replace(/^\/+/, '');
+    const resolved = path.resolve(FRONTEND_DIST, cleanRel);
+    if (!resolved.startsWith(FRONTEND_DIST + path.sep)) return false;
+    try {
+        return fs.statSync(resolved).isFile();
+    } catch {
+        return false;
+    }
+}
+
+function extractSpActiveDevice(req) {
+    let cookieIp = req.cookies?.sp_active_device;
+    if (!cookieIp && req.headers.cookie) {
+        const match = req.headers.cookie.match(/(?:^|;\s*)sp_active_device=([^;]+)/);
+        if (match) cookieIp = match[1];
+    }
+    if (cookieIp) {
+        try { cookieIp = decodeURIComponent(cookieIp); } catch {}
+    }
+    return cookieIp || '';
+}
+
+function isHttpsRequest(req) {
+    if (req.secure) return true;
+    const rawProto = req.headers['x-forwarded-proto'];
+    return typeof rawProto === 'string' &&
+        rawProto.split(',')[0].trim().toLowerCase() === 'https';
+}
+
+function applyCookieIsolation(proxyReq, req, targetIp) {
+    const cookieIp = extractSpActiveDevice(req);
+    if (!cookieIp || cookieIp !== targetIp) {
+        proxyReq.removeHeader('cookie');
+        log('DEBUG', `Device switch (${cookieIp || 'none'} -> ${targetIp}), stripped cookies to prevent collisions.`);
+        return;
+    }
+    const cleaned = stripInternalCookies(req.headers.cookie || '');
+    if (cleaned) {
+        proxyReq.setHeader('cookie', cleaned);
+    } else {
+        proxyReq.removeHeader('cookie');
+    }
+}
+
+function applyTargetReferer(proxyReq, targetIp, targetBase) {
+    const referer = proxyReq.getHeader('referer');
+    if (!referer) return;
+    try {
+        const u = new URL(String(referer));
+        const rPath = u.pathname.replace(new RegExp(`^/${escapeRegex(targetIp)}(?=[/?#]|$)`), '') || '/';
+        proxyReq.setHeader('referer', `${targetBase}${rPath}${u.search}`);
+    } catch {
+        proxyReq.setHeader('referer', `${targetBase}/`);
+    }
+}
+
 /**
- * Resolve target device from URL path, Referer/Origin, or session cookie.
- * Ensures that non-IP paths in Referer do not shadow or block the cookie fallback.
+ * Resolve target device from Host header, URL path, Referer/Origin, session cookie,
+ * or single-device path heuristic. Works for both Express `req` and raw WS `IncomingMessage`.
  *
  * @param {import('http').IncomingMessage} req
- * @param {Array<{ip: string, protocol: string}>} devices
- * @returns {{ip: string, protocol: string} | null}
+ * @param {Array<{ip: string, protocol: string, host?: string}>} devices
+ * @returns {{ip: string, protocol: string, host?: string} | null}
  */
 function resolveDevice(req, devices) {
     if (!devices || !devices.length) return null;
 
-    // 0. Subdomain / Host-based matching (e.g. huawei-web.mybox.online)
+    // 0. Host-based matching (e.g. explicitly configured `device.host` or unambiguous subdomain)
     const hostDevice = matchDeviceByHost(req.headers.host, devices);
     if (hostDevice) {
         req.isHostTarget = true;
@@ -90,48 +170,25 @@ function resolveDevice(req, devices) {
     if (sourceUrl) {
         try {
             const parsed = new URL(sourceUrl);
-            const refSegment = parsed.pathname.split('/').filter(Boolean)[0] || '';
-            if (isValidIp(refSegment)) {
-                // Exact match first; fall back to base-IP only when segment has no port,
-                // so that 127.0.0.1:8082 never matches a device at 127.0.0.1:8083.
-                const segHasPort = refSegment.includes(':');
-                const match = devices.find(d =>
-                    d.ip === refSegment ||
-                    (!segHasPort && d.ip.split(':')[0] === refSegment)
-                );
-                if (match) return match;
-            }
+            let refSegment = parsed.pathname.split('/').filter(Boolean)[0] || '';
+            try { refSegment = decodeURIComponent(refSegment); } catch {}
+            const segMatch = resolveDeviceByIpSegment(refSegment, devices);
+            if (segMatch) return segMatch;
+
             const refHostDevice = matchDeviceByHost(parsed.host, devices);
             if (refHostDevice) return refHostDevice;
         } catch { /* ignore malformed URLs */ }
     }
 
     // 3. Session cookie: sp_active_device={ip}
-    let cookieIp = req.cookies?.sp_active_device;
-    if (!cookieIp && req.headers.cookie) {
-        const match = req.headers.cookie.match(/(?:^|;\s*)sp_active_device=([^;]+)/);
-        if (match) cookieIp = match[1];
-    }
+    const cookieIp = extractSpActiveDevice(req);
+    const cookieMatch = resolveDeviceByIpSegment(cookieIp, devices);
+    if (cookieMatch) return cookieMatch;
 
-    if (cookieIp) {
-        try { cookieIp = decodeURIComponent(cookieIp); } catch {}
-        if (isValidIp(cookieIp)) {
-            // Exact match first; only fall back to base-IP when cookieIp has no port.
-            const cookieHasPort = cookieIp.includes(':');
-            const match = devices.find(d =>
-                d.ip === cookieIp ||
-                (!cookieHasPort && d.ip.split(':')[0] === cookieIp)
-            );
-            if (match) return match;
-        }
-    }
-
-    // 4. Device path heuristic: if this is a request to a device-like path (.asp, .cgi, .php, /api/, /html/)
-    // and there is only 1 valid device registered
-    const isDevicePath = /\.(asp|cgi|php|xml|json)($|\?)/i.test(req.path) ||
-                         /^\/(html|cgi-bin|webserver|api)\//i.test(req.path);
+    // 4. Device path heuristic when exactly 1 valid device is registered
+    const reqPath = req.path ?? (req.url || '').split('?')[0];
     const validDevices = devices.filter(d => isValidIp(d.ip));
-    if (isDevicePath && validDevices.length === 1) {
+    if (isDeviceLikePath(reqPath) && validDevices.length === 1) {
         return validDevices[0];
     }
 
@@ -143,7 +200,7 @@ function resolveDevice(req, devices) {
 // ---------------------------------------------------------------------------
 
 const proxy = createProxyMiddleware({
-    // Target is resolved dynamically via `router`
+    // Overridden dynamically by `router` on every request/upgrade
     target: 'http://127.0.0.1',
 
     router: (req) => {
@@ -152,17 +209,28 @@ const proxy = createProxyMiddleware({
         }
 
         const devices = getDevices();
-        const target = resolveDevice(req, devices);
-        if (target) {
-            req.spTarget = target;
-            const targetPrefix = `/${target.ip}`;
-            if (!req.url.startsWith(targetPrefix)) {
-                req.url = `${targetPrefix}${req.url}`;
-            }
-            return `${target.protocol}://${target.ip}`;
+        const rawPath = (req.url || '').split(/[?#]/)[0];
+        let firstSeg = rawPath.split('/').filter(Boolean)[0] || '';
+        try { firstSeg = decodeURIComponent(firstSeg); } catch {}
+
+        if (isValidIp(firstSeg) && !devices.some(d => d.ip === firstSeg)) {
+            const err = new Error('Forbidden: device not registered');
+            err.statusCode = 403;
+            throw err;
         }
 
-        return 'http://127.0.0.1';
+        const target = resolveDevice(req, devices);
+        if (!target) {
+            const err = new Error('No target device found');
+            err.statusCode = 404;
+            throw err;
+        }
+
+        req.spTarget = target;
+        if (!hasIpPrefix(req.url || '/', target.ip)) {
+            req.url = `/${target.ip}${req.url || '/'}`;
+        }
+        return `${target.protocol}://${target.ip}`;
     },
 
     secure:             false,
@@ -181,10 +249,10 @@ const proxy = createProxyMiddleware({
 
             const pb = proxyBaseUrl(req, target.ip);
             const tb = `${target.protocol}://${target.ip}`;
-            const po = proxyBaseUrl(req, '').replace(/\/$/, '');
+            const po = proxyOriginUrl(req);
             newPath = rewriteRequestPath(newPath, pb, tb, po);
         } else {
-            const first = urlPath.split('?')[0].split('/').filter(Boolean)[0] || '';
+            const first = urlPath.split(/[?#]/)[0].split('/').filter(Boolean)[0] || '';
             if (isValidIp(first)) {
                 newPath = urlPath.replace(new RegExp(`^/${escapeRegex(first)}(?=[/?#]|$)`), '') || '/';
                 if (!newPath.startsWith('/')) newPath = '/' + newPath;
@@ -202,51 +270,23 @@ const proxy = createProxyMiddleware({
             if (!target) return;
 
             const { ip: targetIp, protocol: targetProtocol } = target;
+            applyCookieIsolation(proxyReq, req, targetIp);
 
-            // Check for device switch to prevent cookie collision 403s.
-            // If the browser's active device doesn't match the target, strip the Cookie header.
-            // This ensures the new router receives a clean request instead of the previous router's
-            // session cookies (which share names like `sysauth` or `Cookie`), preventing 403s.
-            let cookieIp = req.cookies?.sp_active_device;
-            if (!cookieIp && req.headers.cookie) {
-                const match = req.headers.cookie.match(/(?:^|;\s*)sp_active_device=([^;]+)/);
-                if (match) cookieIp = match[1];
-            }
-            if (cookieIp) {
-                try { cookieIp = decodeURIComponent(cookieIp); } catch {}
-            }
-            if (!cookieIp || cookieIp !== targetIp) {
-                proxyReq.removeHeader('cookie');
-                log('DEBUG', `Device switch (${cookieIp || 'none'} -> ${targetIp}), stripped cookies to prevent collisions.`);
-            }
+            const targetBase  = `${targetProtocol}://${targetIp}`;
+            const proxyBase   = proxyBaseUrl(req, targetIp);
+            const proxyOrigin = proxyOriginUrl(req);
 
-            const targetBase = `${targetProtocol}://${targetIp}`;
-            const proxyBase  = proxyBaseUrl(req, targetIp);
-            const proxyOrigin = proxyBaseUrl(req, '').replace(/\/$/, '');
-
-            // Set Host to the device's IP so its virtual-host routing works.
             proxyReq.setHeader('host', targetIp);
-
-            // Rewrite the path (query-string OAuth parameters like client_id / redirect_uri).
             proxyReq.path = rewriteRequestPath(proxyReq.path, proxyBase, targetBase, proxyOrigin);
 
-            // Rewrite Origin and Referer so CSRF checks pass.
             if (proxyReq.getHeader('origin')) {
                 proxyReq.setHeader('origin', targetBase);
             }
-            if (proxyReq.getHeader('referer')) {
-                try {
-                    const u     = new URL(proxyReq.getHeader('referer'));
-                    const rPath = u.pathname.replace(new RegExp(`^/${escapeRegex(targetIp)}`), '') || '/';
-                    proxyReq.setHeader('referer', `${targetBase}${rPath}${u.search}`);
-                } catch {
-                    proxyReq.setHeader('referer', `${targetBase}/`);
-                }
-            }
+            applyTargetReferer(proxyReq, targetIp, targetBase);
         },
 
         // ── Outgoing WebSocket ───────────────────────────────────────────────
-        proxyReqWs: (proxyReq, req, socket, options) => {
+        proxyReqWs: (proxyReq, req, socket) => {
             STRIP_HEADERS.forEach(h => proxyReq.removeHeader(h));
 
             const target = req.spTarget || resolveDevice(req, getDevices());
@@ -257,13 +297,18 @@ const proxy = createProxyMiddleware({
             }
             req.spTarget = target;
 
-            const targetHost = target.ip;
+            const targetHost  = target.ip;
             const targetProto = target.protocol || 'http';
+            const targetBase  = `${targetProto}://${targetHost}`;
 
+            applyCookieIsolation(proxyReq, req, targetHost);
             proxyReq.setHeader('host', targetHost);
+
             if (proxyReq.getHeader('origin')) {
-                proxyReq.setHeader('origin', `${targetProto}://${targetHost}`);
+                proxyReq.setHeader('origin', targetBase);
             }
+            applyTargetReferer(proxyReq, targetHost, targetBase);
+
             log('WS', `Proxying WebSocket to ${targetHost}`);
         },
 
@@ -271,7 +316,6 @@ const proxy = createProxyMiddleware({
         proxyRes: (proxyRes, req, res) => {
             const target = req.spTarget;
             if (!target) {
-                // No device target — pass through as-is.
                 res.writeHead(proxyRes.statusCode, proxyRes.headers);
                 proxyRes.pipe(res);
                 return;
@@ -285,63 +329,94 @@ const proxy = createProxyMiddleware({
 
             const headers = { ...proxyRes.headers };
 
-            // Rewrite Location header on redirects.
             if (headers['location']) {
                 headers['location'] = rewriteLocationHeader(
                     headers['location'], targetIp, targetProtocol, proxyBase, isHostTarget
                 );
             }
 
-            // Track and rewrite device Set-Cookie headers and append our session-tracking cookie.
             if (headers['set-cookie']) {
-                require('./cookie-tracker').trackCookies(targetIp, headers['set-cookie']);
+                trackCookies(targetIp, headers['set-cookie']);
             }
+            const isHttps = isHttpsRequest(req);
             const deviceCookies = headers['set-cookie']
-                ? rewriteCookies(headers['set-cookie'], targetIp, isHostTarget)
+                ? rewriteCookies(headers['set-cookie'], targetIp, { isHttps })
                 : [];
-            const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
             const secureFlag = isHttps ? '; Secure' : '';
-            const spCookie = `sp_active_device=${targetIp}; Path=/; Max-Age=2592000; SameSite=Lax${secureFlag}`;
+            const spCookie = `sp_active_device=${encodeURIComponent(targetIp)}; Path=/; Max-Age=2592000; SameSite=Lax${secureFlag}`;
             headers['set-cookie'] = [...deviceCookies, spCookie];
 
-            // Always remove transfer-encoding — Node's http client already de-chunks,
-            // so re-sending it causes protocol violations in the browser.
+            // Node's HTTP client already de-chunks responses
             delete headers['transfer-encoding'];
+
+            const status = proxyRes.statusCode || 200;
+            const hasNoBody = status === 204 || status === 304 || status < 200 || req.method === 'HEAD';
+            if (hasNoBody) {
+                if (status === 204 || status === 304) {
+                    delete headers['content-length'];
+                }
+                res.writeHead(status, headers);
+                proxyRes.pipe(res);
+                return;
+            }
 
             const contentType     = (headers['content-type'] || '').toLowerCase();
             const contentEncoding = (headers['content-encoding'] || '').toLowerCase();
             const isCompressed    = contentEncoding && contentEncoding !== 'identity';
+            const declaredLength  = parseInt(headers['content-length'] || '0', 10);
+            const tooLarge        = Number.isFinite(declaredLength) && declaredLength > MAX_REWRITE_BYTES;
 
-            // Only rewrite uncompressed text payloads.
-            // Compressed payloads must pass through as binary — attempting to
-            // decode them as UTF-8 text would corrupt the gzip/br stream.
-            const isRewritable = !isCompressed && (
+            const isRewritable = !isCompressed && !tooLarge && (
                 contentType.includes('text/html') ||
                 contentType.includes('javascript') ||
                 contentType.includes('json')
             );
 
             if (!isRewritable) {
-                res.writeHead(proxyRes.statusCode, headers);
+                res.writeHead(status, headers);
                 proxyRes.pipe(res);
                 return;
             }
 
-            // Buffer the full response body, rewrite URLs, then send.
             const chunks = [];
-            proxyRes.on('data', chunk => chunks.push(chunk));
-            proxyRes.on('end', () => {
-                let body = Buffer.concat(chunks).toString('utf8');
+            let totalBytes = 0;
+            let overflowed = false;
 
+            proxyRes.on('error', (err) => {
+                log('ERROR', `Upstream response stream error for ${req.originalUrl}: ${err.message}`);
+                if (!res.headersSent) {
+                    res.status(502).json({ error: 'Bad Gateway', message: err.message });
+                } else if (!res.destroyed) {
+                    res.destroy(err);
+                }
+            });
+
+            proxyRes.on('data', chunk => {
+                if (overflowed) return;
+                totalBytes += chunk.length;
+                if (totalBytes > MAX_REWRITE_BYTES) {
+                    // Safety fallback: flush buffered chunks as raw stream without rewriting
+                    overflowed = true;
+                    res.writeHead(status, headers);
+                    for (const c of chunks) res.write(c);
+                    chunks.length = 0;
+                    res.write(chunk);
+                    proxyRes.pipe(res);
+                    return;
+                }
+                chunks.push(chunk);
+            });
+
+            proxyRes.on('end', () => {
+                if (overflowed || res.writableEnded || res.destroyed) return;
+                let body = Buffer.concat(chunks).toString('utf8');
                 body = replaceAbsoluteUrls(body, targetIp, req);
 
-                if (contentType.includes('text/html')) {
-                    body = rewriteHtml(body, targetIp, req.originalUrl);
-                }
-
                 const rewritten = Buffer.from(body, 'utf8');
+                delete headers['etag'];
+                delete headers['content-md5'];
                 headers['content-length'] = String(rewritten.length);
-                res.writeHead(proxyRes.statusCode, headers);
+                res.writeHead(status, headers);
                 res.end(rewritten);
             });
         },
@@ -349,20 +424,19 @@ const proxy = createProxyMiddleware({
         // ── Proxy error ──────────────────────────────────────────────────────
         error: (err, req, res) => {
             log('ERROR', `Proxy error for ${req.originalUrl || req.url || ''}: ${err.message}`);
+            const statusCode = err.statusCode || 502;
             if (res.headersSent) return;
             if (typeof res.status === 'function') {
-                res.status(502).json({ error: 'Bad Gateway', message: err.message });
+                const label = statusCode === 403 ? 'Forbidden' : statusCode === 404 ? 'Not Found' : 'Bad Gateway';
+                res.status(statusCode).json({ error: label, message: err.message });
             } else if (res.writable) {
-                res.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+                const statusText = statusCode === 403 ? '403 Forbidden' : statusCode === 404 ? '404 Not Found' : '502 Bad Gateway';
+                res.end(`HTTP/1.1 ${statusText}\r\nConnection: close\r\n\r\n`);
+                if (typeof res.destroy === 'function') res.destroy();
             }
         },
     },
 });
-
-// ---------------------------------------------------------------------------
-// Frontend dist directory (used to avoid hijacking the proxy's own assets)
-// ---------------------------------------------------------------------------
-const FRONTEND_DIST = path.join(__dirname, '..', 'frontend', 'dist');
 
 // ---------------------------------------------------------------------------
 // Express routing middleware
@@ -372,9 +446,9 @@ const FRONTEND_DIST = path.join(__dirname, '..', 'frontend', 'dist');
  * proxyRouter decides how each request is handled:
  *
  *  1.  /__smartproxy_api/ → skip to the API router (next())
- *  2.  /{registeredIp}/… → body-parse if needed, then proxy
- *  3.  Referer/cookie identifies a device:
- *        - Path is '/'  OR  file exists in frontend/dist → skip to SPA (next())
+ *  2.  /{registeredIp}/…  → body-parse if needed, then proxy (403 if unregistered IP)
+ *  3.  Host / Referer / cookie identifies a device:
+ *        - Path is `/` (without device referer / host target) OR dashboard static file → SPA
  *        - Otherwise → prepend /{ip} to req.url and proxy
  *  4.  No device context → next() (SPA)
  */
@@ -383,9 +457,9 @@ function proxyRouter(req, res, next) {
 
     const devices      = getDevices();
     const firstSegment = req.path.split('/').filter(Boolean)[0] || '';
-    
+
     let targetDevice = null;
-    let urlPrefix = '';
+    let urlPrefix    = '';
 
     // ── Case 1: explicit /{ip}/… URL ────────────────────────────────────────
     if (isValidIp(firstSegment)) {
@@ -395,26 +469,26 @@ function proxyRouter(req, res, next) {
         }
         targetDevice = device;
     } else {
-        // ── Case 2: no IP prefix — check Referer / cookie via resolveDevice ──────
+        // ── Case 2: no IP prefix — check Host / Referer / cookie via resolveDevice
         const device = resolveDevice(req, devices);
         if (device) {
-            // Let the SPA handle the root dashboard and its own static files.
-            if (req.method === 'GET') {
+            if (req.method === 'GET' || req.method === 'HEAD') {
                 let hasDeviceReferer = false;
                 if (req.headers.referer) {
-                    const refUrl = new URL(req.headers.referer, 'http://localhost');
-                    hasDeviceReferer = req.headers.referer.includes(`/${device.ip}`) ||
-                                       matchDeviceByHost(refUrl.host, devices) ||
-                                       /\.(asp|cgi|php|xml|json)($|\?)/i.test(refUrl.pathname) ||
-                                       /^\/(html|cgi-bin|webserver|api)\//i.test(refUrl.pathname);
+                    try {
+                        const refUrl = new URL(req.headers.referer, 'http://localhost');
+                        hasDeviceReferer =
+                            hasIpPrefix(refUrl.pathname, device.ip) ||
+                            Boolean(matchDeviceByHost(refUrl.host, devices)) ||
+                            isDeviceLikePath(refUrl.pathname);
+                    } catch { /* ignore malformed Referer */ }
                 }
 
                 if (req.path === '/' && !hasDeviceReferer && !req.isHostTarget) {
                     return next();
                 }
 
-                const staticPath = path.join(FRONTEND_DIST, req.path);
-                if (!req.isHostTarget && fs.existsSync(staticPath) && req.path !== '/') {
+                if (!req.isHostTarget && !hasDeviceReferer && req.path !== '/' && isDashboardStaticFile(req.path)) {
                     return next();
                 }
             }
@@ -426,19 +500,21 @@ function proxyRouter(req, res, next) {
 
     if (targetDevice) {
         req.spTarget = targetDevice;
-        if (urlPrefix && !req.url.startsWith(urlPrefix)) {
-            // Silently rewrite the URL to include the IP prefix for internal proxying.
-            // Using 307 redirects here causes CORS errors in browsers for XHR POST requests.
+        if (urlPrefix && !hasIpPrefix(req.url, targetDevice.ip)) {
+            // Silently prepend IP prefix internally; 307 redirects break XHR POSTs with CORS errors
             req.url = `${urlPrefix}${req.url}`;
         }
 
-        // Parse the body for requests that may carry proxy URLs in them
         const ct = (req.headers['content-type'] || '').toLowerCase();
+        const declaredLen = parseInt(req.headers['content-length'] || '0', 10);
+        const isSmallMultipart = ct.includes('multipart/form-data') &&
+            (req.path.includes('/auth/') || (Number.isFinite(declaredLen) && declaredLen > 0 && declaredLen <= MAX_MULTIPART_REWRITE_BYTES));
+
         const needsBodyParse =
             ct.includes('application/json') ||
             ct.includes('+json') ||
             ct.includes('application/x-www-form-urlencoded') ||
-            ct.includes('multipart/form-data') ||
+            isSmallMultipart ||
             req.path.includes('/auth/login_flow') ||
             req.path.includes('/auth/token');
 
@@ -452,7 +528,15 @@ function proxyRouter(req, res, next) {
                 parser = express.raw({ type: () => true, limit: '10mb', verify: (r, _res, buf) => { r._rawBody = buf; } });
             }
 
-            return parser(req, res, () => {
+            return parser(req, res, (err) => {
+                if (err) {
+                    if (err.type === 'entity.too.large') {
+                        return res.status(413).json({ error: 'Payload Too Large' });
+                    }
+                    if (!req._rawBody) {
+                        return res.status(400).json({ error: 'Invalid request body' });
+                    }
+                }
                 const bodyBuf = rewriteBody(req, targetDevice, ct);
                 patchReqStream(req, bodyBuf);
                 return proxy(req, res, next);
@@ -467,22 +551,24 @@ function proxyRouter(req, res, next) {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Body rewriting & stream patching helpers
 // ---------------------------------------------------------------------------
 
-/**
- * Rewrite proxy URLs inside the raw request body buffer.
- * Returns the (possibly modified) buffer.
- */
 function rewriteBody(req, device, ct) {
     const bodyBuf = req._rawBody || Buffer.alloc(0);
     if (!bodyBuf.length) return bodyBuf;
 
     const pb = proxyBaseUrl(req, device.ip);
     const tb = `${device.protocol}://${device.ip}`;
-    const po = proxyBaseUrl(req, '').replace(/\/$/, '');
+    const po = proxyOriginUrl(req);
 
     try {
+        // Avoid decoding binary multipart uploads unless the payload actually references our host
+        const hostNeedle = (req.headers.host || '').split(':')[0];
+        if (ct.includes('multipart/form-data') && hostNeedle && !bodyBuf.includes(hostNeedle)) {
+            return bodyBuf;
+        }
+
         const str = bodyBuf.toString('utf8');
         let rewritten;
         if (ct.includes('json')) {
@@ -490,6 +576,7 @@ function rewriteBody(req, device, ct) {
         } else {
             rewritten = rewriteRequestPath(str, pb, tb, po);
         }
+        if (rewritten === str) return bodyBuf;
         return Buffer.from(rewritten, 'utf8');
     } catch (e) {
         log('ERROR', `Body rewrite failed: ${e.message}`);
@@ -498,21 +585,31 @@ function rewriteBody(req, device, ct) {
 }
 
 /**
- * After express.json() / urlencoded() has consumed req, replace the stream
- * methods on req so that HPM can pipe the (rewritten) body buffer downstream.
+ * After express body middleware consumes `req`, wire a PassThrough stream with the
+ * (possibly rewritten) buffer so HPM/httpxy pipes the body downstream cleanly.
  */
 function patchReqStream(req, bodyBuf) {
     const stream = new PassThrough();
     stream.end(bodyBuf);
 
-    req.pipe   = (...a) => stream.pipe(...a);
-    req.on     = (...a) => { stream.on(...a); return req; };
-    req.once   = (...a) => { stream.once(...a); return req; };
-    req.resume = ()     => { stream.resume(); return req; };
-    req.unpipe = (...a) => { stream.unpipe(...a); return req; };
+    req.pipe           = (...a) => stream.pipe(...a);
+    req.unpipe         = (...a) => { stream.unpipe(...a); return req; };
+    req.on             = (...a) => { stream.on(...a); return req; };
+    req.once           = (...a) => { stream.once(...a); return req; };
+    req.off            = (...a) => { stream.off(...a); return req; };
+    req.removeListener = (...a) => { stream.removeListener(...a); return req; };
+    req.resume         = ()     => { stream.resume(); return req; };
+    req.pause          = ()     => { stream.pause(); return req; };
+    req.read           = (...a) => stream.read(...a);
 
     req.headers['content-length'] = String(bodyBuf.length);
     delete req.headers['transfer-encoding'];
 }
 
-module.exports = { proxyRouter, proxy };
+module.exports = {
+    proxyRouter,
+    proxy,
+    resolveDevice,
+    FRONTEND_DIST,
+    isDeviceLikePath,
+};
